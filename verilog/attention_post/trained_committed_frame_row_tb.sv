@@ -57,7 +57,13 @@ module trained_committed_frame_row_tb;
   logic [10:0] positions[281];
   integer query_requests[32];
   bit seen_keys[32][281],seen_values[32][281];
-  integer fault_mode=0;
+  integer fault_mode=0,active_rank=280,low_rank=280,high_rank=281,row_cycle_start=0;
+  integer trace_fd;
+  bit multiple_rows=0;
+  string comparisons,trace_name;
+  logic [2047:0] frame_raw[281*32];
+  logic [511:0] frame_codes[281*32];
+  logic [9:0] frame_units[281];
   bit stale_injected=0;
   logic [15:0] size_req_query,size_rsp_query;
   logic [10:0] size_req_position,size_rsp_position,row_position;
@@ -142,7 +148,7 @@ module trained_committed_frame_row_tb;
 
   always @(posedge clk) if(rst_n) begin
     integer head,slot,index,offset,rank;
-    cycles<=cycles+1; check(cycles<3000000 && !fault && !reset_required,"bounded healthy cache");
+    cycles<=cycles+1; check(cycles-row_cycle_start<1000000 && !fault && !reset_required,"bounded healthy cache");
     if(fabric_request.cmd_valid && fabric_response.cmd_ready) physical_commands<=physical_commands+1;
     if(cache_write_valid && cache_write_ready) begin
       offset=writes-start_writes; head=(offset/(2*tokens))*2+offset%2; slot=first+(offset%(2*tokens))/2;
@@ -157,11 +163,11 @@ module trained_committed_frame_row_tb;
     end
     if(!fault_mode && row.tensor_req_valid && row.tensor_req_ready) begin
       head=int'(row.tensor_req_head); slot=int'(row.tensor_req_key);
-      check(row.tensor_req_query===16'd280 && row.tensor_req_tag===TAG && row.tensor_req_epoch===EPOCH,"broker request frame");
+      check(row.tensor_req_query===16'(active_rank) && row.tensor_req_tag===TAG && row.tensor_req_epoch===EPOCH,"broker request frame");
       if(row.tensor_req_kind==0) begin
         check(slot==0,"query sentinel"); query_requests[head]<=query_requests[head]+1;
       end else begin
-        check(slot<281 && (!config_row[0][head] || slot<32 || slot>=249),"selected head/key");
+        check(slot<=active_rank && (!config_row[0][head] || slot<32 || slot+32>active_rank),"selected head/key");
         if(row.tensor_req_kind==1) begin check(!seen_keys[head][slot],"unique selected key"); seen_keys[head][slot]<=1; end
         else begin check(row.tensor_req_kind===2'd2 && !seen_values[head][slot],"unique selected value"); seen_values[head][slot]<=1; end
       end
@@ -187,12 +193,12 @@ module trained_committed_frame_row_tb;
       check(frame_complete && size_req_slot<=280 && size_req_tag===TAG && size_req_generation===GENERATION
            && size_req_layer===5'd19 && size_req_epoch===EPOCH,"causal size lookup identity");
       size_rsp_slot<=size_req_slot; size_rsp_tag<=size_req_tag; size_rsp_generation<=size_req_generation;
-      rank=fault_mode==0 ? 280 : 150;
+      rank=active_rank;
       check(size_req_query===16'(rank) && size_req_position===positions[rank] && int'(size_req_slot)<=rank,"size lookup belongs to admitted original query prefix");
       index=rank*(rank+1)/2+int'(size_req_slot);
       size_rsp_query<=size_req_query; size_rsp_position<=size_req_position;
       size_rsp_layer<=size_req_layer; size_rsp_epoch<=size_req_epoch; size_rsp_size<=causal_sizes[index]; size_rsp_valid<=1;
-      if(!fault_mode) check(causal_sizes[index]===sizes[size_req_slot],"trained last-row size table");
+      if(rank==280) check(causal_sizes[index]===sizes[size_req_slot],"trained last-row size table");
       if(fault_mode!=0 && size_req_slot==127 && !stale_injected) begin
         check(causal_sizes[index]===10'd4 && sizes[size_req_slot]===10'd7,"stale query would return an observably incorrect multiplicity");
         if(fault_mode==1) size_rsp_query<=280;
@@ -243,12 +249,24 @@ module trained_committed_frame_row_tb;
     row_done_ready=1; @(posedge clk); @(negedge clk); row_done_ready=0; stale_rejections++;
   endtask
 
+  function automatic integer selected_for(input integer head);
+    return config_row[0][head] && active_rank+1>64 ? 64 : active_rank+1;
+  endfunction
   initial begin
+    integer expected_queries,expected_pairs,expected_nonunit;
     check($value$plusargs("FRAME=%s",fixture) && $value$plusargs("ROW=%s",row_dir) && $value$plusargs("CAUSAL=%s",causal_dir),"trained fixture directories");
     if(!$value$plusargs("FAULT=%d",fault_mode)) fault_mode=0;
     check(fault_mode inside {[0:2]},"supported size response mode");
     $readmemh({causal_dir,"/positions.hex"},positions); $readmemh({causal_dir,"/lookup_gold.hex"},causal_sizes);
     check(positions[150]===11'd379 && positions[280]===11'd615,"retained compact rank to original position");
+    multiple_rows=$value$plusargs("COMPARISONS=%s",comparisons);
+    if(multiple_rows) begin
+      check(fault_mode==0 && $value$plusargs("FIRST_ROW=%d",low_rank) && $value$plusargs("STOP_ROW=%d",high_rank)
+            && $value$plusargs("ROW_TRACE=%s",trace_name) && low_rank>=0 && low_rank<high_rank && high_rank<=281,"valid multirow interval");
+      $readmemh({comparisons,"/raw.hex"},frame_raw); $readmemh({comparisons,"/codes.hex"},frame_codes);
+      $readmemh({comparisons,"/units.hex"},frame_units);
+      trace_fd=$fopen(trace_name,"wb"); check(trace_fd!=0,"open fresh physical writeback trace");
+    end else if(fault_mode!=0) begin low_rank=150; high_rank=151; end
     foreach(query_requests[h]) query_requests[h]=0;
     $readmemh({fixture,"/expected.hex"},captured); $readmemh({fixture,"/constants.hex"},constants);
     $readmemh({fixture,"/bias.hex"},biases); $readmemh({row_dir,"/cfg.hex"},config_row);
@@ -279,39 +297,72 @@ module trained_committed_frame_row_tb;
     end
     check(frame_complete && acks==11240,"full trained cache acknowledged");
     reject(GENERATION+1,280); reject(GENERATION,281);
-    row_query=fault_mode==0 ? 280 : 150; row_position=positions[row_query]; row_generation=GENERATION; @(negedge clk); row_valid=1; #1ps; check(!row_cfg_error,"healthy row");
-    do @(posedge clk); while(!row_ready);
-    @(negedge clk); row_valid=0; row_generation='x; row_query='x; row_position='x;
-    wait(row_done_valid===1'b1); @(negedge clk);
-    if(fault_mode!=0) begin
-      check(stale_injected && row_done_error && row_fault && error_code===8'h10 && row_done_tag===TAG && row_done_query===16'd150
-            && row_done_epoch===EPOCH && code_words==0 && !size_rsp_valid && !memory_rsp_valid,"stale size poisoned this row before output publication");
+    for(active_rank=low_rank;active_rank<high_rank;active_rank++) begin
+      @(negedge clk); row_cycle_start=cycles;
+      code_words=0; read_headers=0; read_beats=0; read_results=0; nonunit_sizes=0; size_reads=0; physical_commands=0;
+      foreach(written[w]) written[w]=0;
+      expected_queries=0; expected_pairs=0; expected_nonunit=0;
+      for(int h=0;h<32;h++) begin
+        query_requests[h]=0;
+        expected_queries+=(selected_for(h)+31)/32; expected_pairs+=selected_for(h);
+        if(multiple_rows) begin
+          raw_gold[h]=frame_raw[active_rank*32+h];
+          for(int lane=0;lane<64;lane++) code_gold[h*64+lane]=frame_codes[active_rank*32+h][8*lane+:8];
+        end
+        for(int k=0;k<281;k++) begin
+          seen_keys[h][k]=0; seen_values[h][k]=0;
+          if(k<=active_rank && (!config_row[0][h] || k<32 || k+32>active_rank) &&
+             causal_sizes[active_rank*(active_rank+1)/2+k]>1) expected_nonunit++;
+        end
+      end
+      if(multiple_rows) config_row[5][9:0]=frame_units[active_rank];
+      row_query=16'(active_rank); row_position=positions[row_query]; row_generation=GENERATION; @(negedge clk); row_valid=1; #1ps; check(!row_cfg_error,"healthy row");
+      do @(posedge clk); while(!row_ready);
+      @(negedge clk); row_valid=0; row_generation='x; row_query='x; row_position='x;
+      wait(row_done_valid===1'b1); @(negedge clk);
+      if(fault_mode!=0) begin
+        check(stale_injected && row_done_error && row_fault && error_code===8'h10 && row_done_tag===TAG && row_done_query===16'd150
+              && row_done_epoch===EPOCH && code_words==0 && !size_rsp_valid && !memory_rsp_valid,"stale size poisoned this row before output publication");
+        row_done_ready=1; @(posedge clk); @(negedge clk); row_done_ready=0;
+        check(row_fault && !row_ready,"failed active row requires coupled reset");
+        $display("TRAINED_BAD_SIZE_PASS mode=%0d query=150 original_position=379 key=127 correct=4 injected=7 published_words=0",fault_mode);
+        $finish;
+      end
+      check(!row_done_error && !row_fault && row_done_tag===TAG && row_done_epoch===EPOCH && row_done_query===16'(active_rank)
+            && row_done_unit===$signed(config_row[5][9:0]),"actual trained row completion");
+      check(!memory_rsp_valid && read_headers==read_results && read_beats==8*read_headers && size_reads==expected_pairs &&
+            nonunit_sizes==expected_nonunit && code_words==256 && physical_commands>0 && stale_rejections==3,"cache, size, physical and code closure");
+      check(read_headers==expected_queries+2*expected_pairs,"query reloads and matching key/value traversals");
+      for(int h=0;h<32;h++) begin
+        check(query_requests[h]==(selected_for(h)+31)/32,"exact 32-key query tile reloads");
+        for(int k=0;k<281;k++) begin
+          check(seen_keys[h][k]===(k<=active_rank && (!config_row[0][h] || k<32 || k+32>active_rank)) && seen_values[h][k]===seen_keys[h][k],"all expected keys and values per head");
+        end
+        check(written[int'(SCRATCH>>3)+1024+h] && memory[int'(SCRATCH>>3)+1024+h]==={55'd0,config_row[2][9*(h/8)+:9]},"value unit");
+        for(int lane=0;lane<64;lane++) begin
+          check(written[int'(SCRATCH>>3)+h*32+lane/2] && memory[int'(SCRATCH>>3)+h*32+lane/2][32*(lane%2)+:32]===raw_gold[h][32*lane+:32],"raw accumulator");
+          check(written[int'(CODES>>3)+h*8+lane/8] && memory[int'(CODES>>3)+h*8+lane/8][8*(lane%8)+:8]===code_gold[64*h+lane],"calibrated byte");
+          if(multiple_rows) begin
+            for(int b=0;b<4;b++) $fwrite(trace_fd,"%c",memory[int'(SCRATCH>>3)+h*32+lane/2][32*(lane%2)+8*b+:8]);
+            $fwrite(trace_fd,"%c",memory[int'(CODES>>3)+h*8+lane/8][8*(lane%8)+:8]);
+          end
+        end
+      end
+      if(multiple_rows) begin
+        check($ftell(trace_fd)==(active_rank-low_rank+1)*10240,"complete actual per-lane raw/code records");
+        $fflush(trace_fd);
+        $display("CAUSAL_ROW rank=%0d position=%0d reads=%0d pairs=%0d nonunit=%0d commands=%0d cycles=%0d",active_rank,positions[active_rank],read_headers,size_reads,nonunit_sizes,physical_commands,cycles-row_cycle_start);
+      end
       row_done_ready=1; @(posedge clk); @(negedge clk); row_done_ready=0;
-      check(row_fault && !row_ready,"failed active row requires coupled reset");
-      $display("TRAINED_BAD_SIZE_PASS mode=%0d query=150 original_position=379 key=127 correct=4 injected=7 published_words=0",fault_mode);
-      $finish;
     end
-    check(!row_done_error && !row_fault && row_done_tag===TAG && row_done_epoch===EPOCH && row_done_query===16'd280
-          && row_done_unit===$signed(config_row[5][9:0]),"actual trained row completion");
-    check(!memory_rsp_valid && read_headers==read_results && read_beats==8*read_headers && size_reads==4435 &&
-          nonunit_sizes==1492 && code_words==256 && physical_commands>0 && stale_rejections==3,"cache, size, physical and code closure");
-    check(read_headers==9011,"141 query reloads and matching key/value traversals");
-    for(int h=0;h<32;h++) begin
-      check(query_requests[h]==(config_row[0][h] ? 2 : 9),"exact 32-key query tile reloads");
-      for(int k=0;k<281;k++) begin
-        check(seen_keys[h][k]===(!config_row[0][h] || k<32 || k>=249) && seen_values[h][k]===seen_keys[h][k],"all expected keys and values per head");
-      end
-      check(written[int'(SCRATCH>>3)+1024+h] && memory[int'(SCRATCH>>3)+1024+h]==={55'd0,config_row[2][9*(h/8)+:9]},"value unit");
-      for(int lane=0;lane<64;lane++) begin
-        check(written[int'(SCRATCH>>3)+h*32+lane/2] && memory[int'(SCRATCH>>3)+h*32+lane/2][32*(lane%2)+:32]===raw_gold[h][32*lane+:32],"raw accumulator");
-        check(written[int'(CODES>>3)+h*8+lane/8] && memory[int'(CODES>>3)+h*8+lane/8][8*(lane%8)+:8]===code_gold[64*h+lane],"calibrated byte");
-      end
-    end
-    row_done_ready=1; @(posedge clk); @(negedge clk); row_done_ready=0; retire_valid=1;
+    retire_valid=1;
     do @(posedge clk); while(!retire_ready);
     @(negedge clk); retire_valid=0;
     check(!committed_valid && !row_busy && !busy,"one retired frame and drained row");
-    $display("TRAINED_COMMITTED_ROW_PASS writes=%0d reads=%0d sizes=%0d nonunit=%0d raw=2048 codes=2048 rejected=%0d physical_commands=%0d cycles=%0d",
+    if(multiple_rows) begin
+      $fclose(trace_fd);
+      $display("CAUSAL_ROWS_PASS first=%0d stop=%0d frame_writes=%0d rejected=%0d",low_rank,high_rank,acks,stale_rejections);
+    end else $display("TRAINED_COMMITTED_ROW_PASS writes=%0d reads=%0d sizes=%0d nonunit=%0d raw=2048 codes=2048 rejected=%0d physical_commands=%0d cycles=%0d",
         acks,read_headers,size_reads,nonunit_sizes,stale_rejections,physical_commands,cycles);
     $finish;
   end
