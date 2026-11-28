@@ -7,11 +7,11 @@
 // Hold retire_request until retire_request_ready. The controller then owns the
 // cache retirement offer through its handshake, including while backpressured.
 module tri_oracle_qkv_attention_owner (
-    input  logic clk, rst_n, cancel, hard_fault,
-    input  logic generation_started, cache_committed, cache_idle,
-    input  logic projection_idle, projection_reads_drained, fabric_quiet,
-    input  logic broker_started, broker_busy, broker_completed,
-    input  logic retire_request, cache_retire_ready,
+    input wire logic clk, rst_n, cancel, hard_fault,
+    input wire logic generation_started, cache_committed, cache_idle,
+    input wire logic projection_idle, projection_reads_drained, fabric_quiet,
+    input wire logic broker_started, broker_busy, broker_completed,
+    input wire logic retire_request, cache_retire_ready,
     output logic generation_allowed, broker_allowed, retire_request_ready,
     output logic cache_retire_valid, projection_owned, reset_required
 );

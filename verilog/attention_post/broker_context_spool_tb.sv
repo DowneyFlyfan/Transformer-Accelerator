@@ -75,22 +75,19 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0, R
     assign fabric_out_valid=attention_response.out_valid;
     assign fabric_out_slot=attention_response.out_output;
     assign fabric_out_data=attention_response.out_data;
-    assign physical_softmax_request=qkv_projection_owned ? '0:softmax_request;
-    assign softmax_response=qkv_projection_owned ? '0:physical_softmax_response;
     if (REAL_TENSOR) begin : shared_fabric_owner
-        wire fabric_quiet=!physical_request.cmd_valid && !physical_request.load_valid && physical_response.out_valid=='0;
-        tri_oracle_qkv_attention_owner phase (
+        tri_oracle_qkv_attention_fabric path (
             .clk,.rst_n,.cancel,.hard_fault(cache_fault || reset_required || (done_valid && done_error)),
             .generation_allowed,.generation_started,.cache_committed,.cache_idle,
-            .projection_idle,.projection_reads_drained,.fabric_quiet,
+            .projection_idle,.projection_reads_drained,
             .broker_started(cfg_valid && cfg_ready),.broker_busy(busy),.broker_completed(done_valid && done_ready),
             .retire_request(cache_retire),.cache_retire_ready,.broker_allowed,.retire_request_ready,
-            .cache_retire_valid(retire_to_cache),.projection_owned(qkv_projection_owned),.reset_required(owner_fault)
-        );
-        tri_oracle_fabric_owner_mux owner_mux (
-            .rst_n,.projection_owned(qkv_projection_owned),.attention_request,.projection_request(qkv_request),
+            .cache_retire_valid(retire_to_cache),.projection_owned(qkv_projection_owned),.reset_required(owner_fault),
+            .attention_request,.projection_request(qkv_request),
             .fabric_request(physical_request),.fabric_response(physical_response),
-            .attention_response,.projection_response(qkv_response)
+            .attention_response,.projection_response(qkv_response),
+            .attention_softmax_request(softmax_request),.attention_softmax_response(softmax_response),
+            .fabric_softmax_request(physical_softmax_request),.fabric_softmax_response(physical_softmax_response)
         );
         logic was_projection_owner;
         always @(posedge clk) begin
@@ -120,6 +117,8 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0, R
         assign attention_response=physical_response;
         assign qkv_response='0;
         assign owner_fault=0;
+        assign physical_softmax_request=softmax_request;
+        assign softmax_response=physical_softmax_response;
     end
     tri_oracle_compute_fabric #(
         .AGGREGATOR_SIGN_BANK(1), .AGGREGATOR_MERGE_TABLE(1), .LOCAL_TOKEN_SIZES(1),

@@ -76,7 +76,8 @@ def main():
         cache_inputs["tensor_manifest_sha256"] = hashlib.sha256(operand_manifest.read_bytes()).hexdigest()
         traffic_file = run / "accepted_operand_headers.bin"
         extra_args.extend([f"+QKV_TENSOR_OPERANDS={operand_dir}", f"+TRAFFIC={traffic_file}"])
-        extra_sources.extend(["tri_oracle_qkv_attention_owner.sv", "qkv_real_tensor_provider_tb.sv"])
+        extra_sources.extend(["tri_oracle_qkv_attention_owner.sv", "tri_oracle_qkv_attention_fabric.sv",
+                              "qkv_real_tensor_provider_tb.sv"])
         top = "tri_oracle_joined_real_tensor_qkv_broker_tb"
 
     lines = fabric_sources()
