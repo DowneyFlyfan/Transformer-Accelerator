@@ -44,10 +44,13 @@ def encode_and_verify(path, data):
                 operand_bytes=len(data), words=len(data)//8, source_bytes_sha256=hashlib.sha256(data).hexdigest())
 
 
-def traffic(activation):
+def traffic(activation, first_slot=0):
     """Predict logical headers independently from the ordinary controller's iteration axes."""
-    rows = [list(struct.unpack_from("<256Q", activation, token*ROW_BYTES)) for token in range(TOKENS)]
-    union = [any(tokens) for tokens in zip(*rows)]
+    tokens, tail = divmod(len(activation), ROW_BYTES)
+    if tail or not 1 <= tokens <= 16 or not 0 <= first_slot <= 1024 - tokens:
+        raise ValueError("Expected 1..16 aligned activation rows within the 1,024-slot cache")
+    rows = [list(struct.unpack_from("<256Q", activation, token*ROW_BYTES)) for token in range(tokens)]
+    union = [any(words) for words in zip(*rows)]
     chunks = {}
     tiles = []
     for part in range(PARTS):
@@ -80,10 +83,10 @@ def traffic(activation):
 
     for job in range(JOBS):
         for tile in range(0, PART_WORDS, TILE_WORDS):
-            for token in range(TOKENS):
+            for token in range(tokens):
                 for part in range(PARTS):
                     for word in range(0, TILE_WORDS, MAX_BURST):
-                        index = token*FEATURE_WORDS + part*PART_WORDS + tile + word
+                        index = (first_slot+token)*FEATURE_WORDS + part*PART_WORDS + tile + word
                         header("activation", ACTIVATION_BASE+8*index, MAX_BURST)
             for cluster_start in range(0, ROWS_PER_JOB, 32):
                 for part in range(PARTS):
@@ -96,8 +99,8 @@ def traffic(activation):
     expected_weight_headers = CHANNELS * sum(len(bursts) for bursts in chunks.values())
     if (counts["weights"]["beats"] != CHANNELS*sum(union)
             or counts["weights"]["headers"] != expected_weight_headers
-            or counts["activation"]["beats"] != JOBS*TOKENS*FEATURE_WORDS
-            or counts["activation"]["headers"] != JOBS*TOKENS*FEATURE_WORDS//MAX_BURST):
+            or counts["activation"]["beats"] != JOBS*tokens*FEATURE_WORDS
+            or counts["activation"]["headers"] != JOBS*tokens*FEATURE_WORDS//MAX_BURST):
         raise ValueError("Header enumeration and per-channel closed-form counts differ")
     counts["total"] = {key: counts["activation"][key]+counts["weights"][key] for key in counts["activation"]}
     return dict(counts=counts, active_feature_words=sum(union), tiles=tiles, jobs=JOBS,
