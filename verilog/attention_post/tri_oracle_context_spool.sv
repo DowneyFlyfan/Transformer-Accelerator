@@ -69,17 +69,6 @@ module tri_oracle_context_spool (
         return value[31] ? -value : value;
     endfunction
 
-    // Smallest dyadic unit that fits the unrounded absolute peak.
-    function automatic logic signed [9:0] unit_for_peak(
-        input logic [31:0] value_peak, input logic signed [8:0] exponent);
-        logic [63:0] threshold;
-        for (int power = -22; power <= 9; power++) begin
-            threshold = power < 0 ? (64'd8322945 >> -power) : (64'd8322945 << power);
-            if (64'(value_peak) <= threshold) return 10'(int'(exponent) + power);
-        end
-        return 10'(int'(exponent) + 9);  // The last threshold exceeds 2^31.
-    endfunction
-
     logic [64:0] spool_last, code_last;
     logic signed [9:0] cfg_min_difference, cfg_max_difference, difference;
     logic cfg_bad;
@@ -186,7 +175,23 @@ module tri_oracle_context_spool (
     assign low_mag = magnitude(wr_data[31:0]);
     assign high_mag = magnitude(wr_data[63:32]);
     assign pair_peak = low_mag > high_mag ? low_mag : high_mag;
-    assign head_candidate = unit_for_peak(peak, value_unit);
+    // Select the smallest power whose scaled threshold covers the magnitude.
+    logic [31:0] peak_fits;
+    logic signed [5:0] peak_power;
+    for (genvar i = 0; i < 32; i++) begin : peak_threshold
+        localparam int POWER = i - 22;
+        localparam logic [63:0] THRESHOLD = POWER < 0 ? (64'd8322945 >> -POWER)
+                                                      : (64'd8322945 << POWER);
+        assign peak_fits[i] = {32'b0, peak} <= THRESHOLD;
+    end
+    always_comb begin
+        peak_power = 6'sd9;
+        for (int i = 31; i >= 0; i--) begin
+            if (peak_fits[i]) peak_power = 6'(i - 22);
+        end
+    end
+    // Extend both signed fields before adding at the stored unit width.
+    assign head_candidate = {value_unit[8], value_unit} + {{4{peak_power[5]}}, peak_power};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

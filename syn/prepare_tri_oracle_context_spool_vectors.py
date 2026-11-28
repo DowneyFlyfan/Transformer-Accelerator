@@ -192,6 +192,13 @@ def build_cases() -> list[dict]:
         "final_scratch_ack_unknown_error_after_terminal",
         "middle_raw_read_unknown_data_then_drain"], 18):
         add(name, scenario=scenario, success=scenario in (18, 20))
+    # Adjacent magnitudes select powers -1 and 0 with the same negative exponent.
+    half_threshold = 127 * DENOMINATOR // 2
+    for name, peak in (("negative_unit_at_half_threshold", half_threshold),
+                       ("negative_unit_above_half_threshold", half_threshold + 1)):
+        row = [peak, -peak] + [0] * (LANES - 2)
+        add(name, data=[row] * HEADS, units=[-197] * HEADS,
+            weights=[0] * HEADS, outputs=[-173] * HEADS)
     return cases
 
 
