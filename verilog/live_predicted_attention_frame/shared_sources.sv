@@ -97,6 +97,13 @@
 `include "verilog/tri_oracle_decoder_channel_writeback.sv"
 `include "verilog/tri_oracle_fused_input_normalizer.sv"
 `include "verilog/tri_oracle_head_mask_commit.sv"
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+`include "verilog/tri_oracle_grouped_token_sizes.sv"
+`endif
+`include "verilog/attention_post/tri_oracle_context_spool.sv"
+`include "verilog/attention_post/tri_oracle_broker_context_spool.sv"
+`endif
 `include "verilog/live_predicted_attention_frame/tb.sv"
 `include "verilog/live_head_prediction_frame/physical_probes.sv"
 `include "verilog/live_head_prediction_frame/memory_inventory.sv"

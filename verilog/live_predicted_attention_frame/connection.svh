@@ -35,9 +35,22 @@
     logic [15:0] a_context_query,a_context_epoch;
     logic [31:0] a_context_tag,a_seen=0,a_committed_mask=0;
     logic signed [7:0] a_context_exponent;
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+    logic [287:0] a_cfg[6];
+    logic a_cfg_error;
+    logic signed [9:0] a_done_unit;
+    logic [31:0] a_done_tag;
+    logic [15:0] a_done_query,a_done_epoch;
+`endif
     int a_delay=0,a_values_read=0,a_keys_read=0,a_contexts=0;
     int a_head_keys[32],a_head_values[32];
     string context_root;
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+    `include "verilog/attention_post/predicted_online_sizes.svh"
+`endif
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+    `include "verilog/attention_post/predicted_context_spool_checks.svh"
+`endif
     always_comb begin
         predictor_bus='0;
         predictor_bus.rst_n=backend_rst_n;
@@ -57,13 +70,33 @@
         backend_out_output=physical_return.out_output;backend_out_data=physical_return.out_data;
         attention_softmax_response=context_phase ? physical_softmax_response:'0;
         a_req_ready=context_phase && !a_serving && !a_rsp_valid && cycles%5!=0;
+`ifndef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
         a_context_ready=context_phase && cycles%7!=0;
+`endif
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+        mask_ready=context_phase && a_cfg_ready && !mask_error && online_sizes_ready;
+`else
         mask_ready=context_phase && a_cfg_ready && !mask_error;
+`endif
     end
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+    tri_oracle_broker_context_spool attention (
+`else
     tri_oracle_complete_head_broker attention (
+`endif
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+        .clk,.rst_n,.cfg_valid(context_phase && mask_valid && !mask_error && online_sizes_ready),.cfg_ready(a_cfg_ready),
+`else
         .clk,.rst_n,.cfg_valid(context_phase && mask_valid && !mask_error),.cfg_ready(a_cfg_ready),
+`endif
         .cfg_heads(mask_heads),.cfg_streaming(mask_streaming),.cfg_total_keys(11'd281),.cfg_visible_keys(11'd281),
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+        .cfg_score_shifts(a_cfg[1][223:0]),.cfg_value_exponents(a_cfg[2][35:0]),
+        .cfg_spool_base(SPOOL_BASE),.cfg_code_base(CODE_BASE),
+        .cfg_weight_units(a_cfg[3]),.cfg_output_units(a_cfg[4]),.cfg_error(a_cfg_error),
+`else
         .cfg_score_shifts(ATTENTION_SHIFTS),.cfg_value_exponents(ATTENTION_EXPONENTS),
+`endif
         .cfg_query(16'd280),.cfg_epoch(mask_epoch),.cfg_tag(mask_tag),.cancel(1'b0),
         .tensor_req_valid(a_req_valid),.tensor_req_ready(a_req_ready),.tensor_req_kind(a_req_kind),
         .tensor_req_head(a_req_head),.tensor_req_key(a_req_key),.tensor_req_query(a_req_query),
@@ -71,12 +104,24 @@
         .tensor_rsp_valid(a_rsp_valid),.tensor_rsp_ready(a_rsp_ready),.tensor_rsp_error(1'b0),
         .tensor_rsp_kind(a_rsp_kind),.tensor_rsp_head(a_rsp_head),.tensor_rsp_key(a_rsp_key),.tensor_rsp_size(a_rsp_size),
         .tensor_rsp_query(a_rsp_query),.tensor_rsp_epoch(a_rsp_epoch),.tensor_rsp_tag(a_rsp_tag),
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+        .tensor_rsp_value_exponent($signed(a_cfg[2][(a_rsp_head/8)*9+:9])),.tensor_rsp_data(a_rsp_data),
+`else
         .tensor_rsp_value_exponent(-8'sd5),.tensor_rsp_data(a_rsp_data),
         .context_valid(a_context_valid),.context_ready(a_context_ready),.context_head(a_context_head),
         .context_query(a_context_query),.context_epoch(a_context_epoch),.context_tag(a_context_tag),
         .context_value_exponent(a_context_exponent),.context_data(a_context_data),
+`endif
         .all_contexts_collected(a_collected),.done_valid(a_done),.done_ready(1'b0),
         .done_error(a_error),.reset_required(a_reset),.busy(a_busy),.error_code(a_error_code),
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+        .done_unit(a_done_unit),.done_tag(a_done_tag),.done_query(a_done_query),.done_epoch(a_done_epoch),
+        .wr_req_valid(sp_wr_req_valid),.wr_req_ready(sp_wr_req_ready),.wr_address(sp_wr_address),.wr_length(sp_wr_length),
+        .wr_data_valid(sp_wr_data_valid),.wr_data_ready(sp_wr_data_ready),.wr_data(sp_wr_data),.wr_last(sp_wr_last),
+        .wr_rsp_valid(sp_wr_rsp_valid),.wr_rsp_ready(sp_wr_rsp_ready),.wr_error(sp_wr_error),
+        .rd_req_valid(sp_rd_req_valid),.rd_req_ready(sp_rd_req_ready),.rd_address(sp_rd_address),.rd_length(sp_rd_length),
+        .rd_rsp_valid(sp_rd_rsp_valid),.rd_rsp_ready(sp_rd_rsp_ready),.rd_data(sp_rd_data),.rd_last(sp_rd_last),.rd_error(sp_rd_error),
+`endif
         .fabric_load_valid(attention_bus.load_valid),.fabric_load_error(physical_return.load_error),
         .fabric_load_core(attention_bus.load_core),.fabric_load_kind(attention_bus.load_kind),
         .fabric_load_addr(attention_bus.load_addr),.fabric_load_data(attention_bus.load_data),
@@ -90,6 +135,17 @@
         .fabric_out_slot(physical_return.out_output),.fabric_out_data(physical_return.out_data),
         .softmax_request(attention_softmax),.softmax_response(attention_softmax_response)
     );
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+    // Passive observation only; the actual spool supplies broker backpressure.
+    assign a_context_valid=attention.broker_context_valid;
+    assign a_context_ready=attention.broker_context_ready;
+    assign a_context_head=attention.broker_context_head;
+    assign a_context_query=attention.broker_context_query;
+    assign a_context_epoch=attention.broker_context_epoch;
+    assign a_context_tag=attention.broker_context_tag;
+    assign a_context_exponent=attention.broker_context_value_exponent;
+    assign a_context_data=attention.broker_context_data;
+`endif
     always_comb attention_bus.rst_n=rst_n;
     function automatic logic [511:0] attention_operand(input int kind,head,key);
         logic [511:0] value;
@@ -124,7 +180,11 @@
                 $fatal(1,"PREDICTED_ATTENTION_SKIPPED_KEY_REQUESTED");
             a_rsp_kind<=a_req_kind;a_rsp_head<=a_req_head;a_rsp_key<=a_req_key;
             a_rsp_query<=a_req_query;a_rsp_epoch<=a_req_epoch;a_rsp_tag<=a_req_tag;
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+            a_rsp_size<=a_req_kind==1 ? online_selected_size[0]:10'd1;
+`else
             a_rsp_size<=a_req_kind==1 ? a_sizes[a_req_key]:10'd1;
+`endif
             a_rsp_data<=attention_operand(int'(a_req_kind),int'(a_req_head),int'(a_req_key));
             a_serving<=1;a_delay<=2+cycles%3;
             if(a_req_kind==1)begin a_keys_read++;a_head_keys[a_req_head]++;end
@@ -140,7 +200,11 @@
             if($isunknown({a_context_head,a_context_query,a_context_epoch,a_context_tag,a_context_data,a_context_exponent}) ||
                a_context_data!==a_gold[a_context_head] || a_seen[a_context_head] ||
                a_context_query!==16'd280 || a_context_epoch!==PredictionEpoch ||
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+               a_context_tag!==PredictionTag || a_context_exponent!==a_cfg[2][(a_context_head/8)*9+:8])
+`else
                a_context_tag!==PredictionTag || a_context_exponent!==-8'sd5)
+`endif
                 $fatal(1,"PREDICTED_ATTENTION_CONTEXT_WRONG head=%0d",a_context_head);
             if(a_context_ready)begin
                 a_seen[a_context_head]<=1;a_contexts++;
@@ -159,6 +223,9 @@
             $fatal(1,"PREDICTED_ATTENTION_INCOMPLETE_PREDICTION");
         $display("PREDICTED_ATTENTION_BEGIN tick=%0t",$time);
         @(negedge clk);context_phase=1;
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+        run_predicted_online_sizes();
+`endif
         while(!a_done)@(negedge clk);
         if(a_error || a_reset || !a_collection_seen || a_seen!==32'hffffffff || a_contexts!=32 ||
            a_keys_read!=4435 || a_values_read!=4435 || a_serving || a_rsp_valid)
@@ -168,13 +235,26 @@
                a_head_values[head]!=(a_committed_mask[head]?64:281))
                 $fatal(1,"PREDICTED_ATTENTION_HEAD_COVERAGE head=%0d",head);
         end
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+        check_spool_row();
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+        check_predicted_online_sizes();
+`endif
+`endif
         repeat(3)@(negedge clk);
         $display("PREDICTED_ATTENTION_FULL_PASS heads=32 contexts=2048 keys=4435 values=4435 streaming=%08h",a_committed_mask);
     endtask
     initial begin
         if(!$value$plusargs("CONTEXT_ROOT=%s",context_root))$fatal(1,"PREDICTED_ATTENTION_FIXTURE_REQUIRED");
+`ifdef TRI_ORACLE_CALIBRATED_PREDICTED_SPOOL
+        $readmemh({context_root,"/trained32_v.hex"},a_values);
+        $readmemh({context_root,"/trained32_gold.hex"},a_gold);
+        $readmemh({context_root,"/cfg.hex"},a_cfg);
+        $readmemh({context_root,"/codes.hex"},sp_code_gold);
+`else
         $readmemh({context_root,"/value.hex"},a_values);
         $readmemh({context_root,"/expected.hex"},a_gold);
+`endif
         $readmemh({context_root,"/sizes.hex"},a_sizes);
         for(int head=0;head<32;head++)begin a_head_keys[head]=0;a_head_values[head]=0;end
     end

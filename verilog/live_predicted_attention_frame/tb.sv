@@ -90,9 +90,17 @@ module tri_oracle_trained_head_prediction_tb;
         .cmd_output(physical_bus.cmd_output),.cmd_accumulate(physical_bus.cmd_accumulate),.cmd_reduce(physical_bus.cmd_reduce),
         .core_score_select(physical_bus.core_select),.activation_reloaded(physical_bus.activation_reloaded),
         .out_valid(physical_return.out_valid),.out_ready(physical_bus.out_ready),.out_output(physical_return.out_output),.out_data(physical_return.out_data),
+`ifdef TRI_ORACLE_PREDICTED_ONLINE_SIZES
+        .softmax_request(context_phase ? attention_softmax:'0),.softmax_response(physical_softmax_response),
+        .merge_sign_data(online_sign_data),.merge_sign_control('0),.merge_sign_counts(),
+        .merge_table_request('0),.merge_table_word(),
+        .token_sizes_request(online_count_req),.token_sizes_response(online_count_rsp),
+        .merge_request(online_merge_req),.merge_response(online_merge_rsp),
+`else
         .softmax_request(context_phase ? attention_softmax:'0),.softmax_response(physical_softmax_response),.merge_sign_data('0),.merge_sign_control('0),.merge_sign_counts(),
         .merge_table_request('0),.merge_table_word(),.token_sizes_request('0),.token_sizes_response(),
         .merge_request('0),.merge_response(),
+`endif
         // Classifier lifetime spans tensor backend resets.
         .strip_rst_n(rst_n),.strip_request('0),.strip_response(),.head_request(context_phase ? 400'd0:head_request),.head_response
     );

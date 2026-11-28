@@ -79,7 +79,7 @@ module tri_oracle_broker_context_spool (
     input wire logic [19:0] fabric_out_slot,
     input wire logic [5119:0] fabric_out_data,
     output tri_oracle_wac_softmax_types::request_t softmax_request,
-    input tri_oracle_wac_softmax_types::response_t softmax_response,
+    input wire tri_oracle_wac_softmax_types::response_t softmax_response,
 
     output logic wr_req_valid,
     input wire logic wr_req_ready,
