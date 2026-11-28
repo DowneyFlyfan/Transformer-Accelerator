@@ -4,11 +4,11 @@
 // A real broker and compute fabric drive the context spool. Only the tensor
 // source and scratch port peers are behavioral. Score/probability/context
 // signals are never driven by the reference model.
-module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0);
+module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0, REAL_TENSOR = 0);
     localparam logic [63:0] SCRATCH = 64'h400, CODES = 64'h4000;
     localparam integer WORDS = 2304;
     localparam integer TRAINED = 0, BAD_V_UNIT = 1, NEGATIVE_UNITS = 2, ALIAS_UNITS = 3, LATE_QUERY = 4;
-    localparam integer LATE_KEYS = 281, MAX_CASE_CYCLES = 1000000;
+    localparam integer LATE_KEYS = 281, MAX_CASE_CYCLES = REAL_TENSOR ? 8000000 : 1000000;
     logic clk = 0, rst_n = 0, cancel = 0;
     logic cfg_valid = 0, cfg_ready;
     logic [31:0] cfg_streaming, cfg_tag, cfg_heads;
@@ -53,23 +53,90 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0);
     logic [4:0] wr_length, rd_length;
     logic rd_req_valid, rd_req_ready, rd_rsp_valid, rd_rsp_ready, rd_last, rd_error;
 
-    tri_oracle_broker_context_spool dut (.*);
+    logic cache_start = 0, cache_retire = 0;
+    logic cache_initialized, cache_committed, cache_retire_ready;
+
+    tri_oracle_fabric_owner_types::request_t attention_request, qkv_request, physical_request;
+    tri_oracle_fabric_owner_types::response_t attention_response, qkv_response, physical_response;
+    tri_oracle_wac_softmax_types::request_t physical_softmax_request;
+    tri_oracle_wac_softmax_types::response_t physical_softmax_response;
+    logic qkv_projection_owned, projection_idle, projection_reads_drained;
+    logic generation_allowed, generation_started, cache_idle, cache_fault;
+    logic broker_allowed, raw_cfg_ready, retire_request_ready, retire_to_cache, owner_fault;
+    assign cfg_ready=broker_allowed && raw_cfg_ready;
+    tri_oracle_broker_context_spool dut (.cfg_valid(cfg_valid && broker_allowed),.cfg_ready(raw_cfg_ready),.*);
+    assign attention_request='{rst_n:rst_n,load_valid:fabric_load_valid,load_core:fabric_load_core,
+        load_kind:fabric_load_kind,load_addr:fabric_load_addr,load_data:fabric_load_data,load_rows:fabric_load_rows,
+        cmd_valid:fabric_cmd_valid,cmd_clusters:fabric_cmd_clusters,cmd_weight:fabric_cmd_weight,cmd_mask:fabric_cmd_mask,
+        cmd_activation:fabric_cmd_activation,cmd_output:fabric_cmd_output,cmd_accumulate:fabric_cmd_accumulate,
+        cmd_reduce:fabric_cmd_reduce,core_select:fabric_core_select,activation_reloaded:fabric_activation_reloaded,out_ready:fabric_out_ready};
+    assign fabric_load_error=attention_response.load_error;
+    assign fabric_cmd_ready=attention_response.cmd_ready;
+    assign fabric_out_valid=attention_response.out_valid;
+    assign fabric_out_slot=attention_response.out_output;
+    assign fabric_out_data=attention_response.out_data;
+    assign physical_softmax_request=qkv_projection_owned ? '0:softmax_request;
+    assign softmax_response=qkv_projection_owned ? '0:physical_softmax_response;
+    if (REAL_TENSOR) begin : shared_fabric_owner
+        wire fabric_quiet=!physical_request.cmd_valid && !physical_request.load_valid && physical_response.out_valid=='0;
+        tri_oracle_qkv_attention_owner phase (
+            .clk,.rst_n,.cancel,.hard_fault(cache_fault || reset_required || (done_valid && done_error)),
+            .generation_allowed,.generation_started,.cache_committed,.cache_idle,
+            .projection_idle,.projection_reads_drained,.fabric_quiet,
+            .broker_started(cfg_valid && cfg_ready),.broker_busy(busy),.broker_completed(done_valid && done_ready),
+            .retire_request(cache_retire),.cache_retire_ready,.broker_allowed,.retire_request_ready,
+            .cache_retire_valid(retire_to_cache),.projection_owned(qkv_projection_owned),.reset_required(owner_fault)
+        );
+        tri_oracle_fabric_owner_mux owner_mux (
+            .rst_n,.projection_owned(qkv_projection_owned),.attention_request,.projection_request(qkv_request),
+            .fabric_request(physical_request),.fabric_response(physical_response),
+            .attention_response,.projection_response(qkv_response)
+        );
+        logic was_projection_owner;
+        always @(posedge clk) begin
+            was_projection_owner<=qkv_projection_owned;
+            if(rst_n)begin
+                check(!owner_fault,"shared fabric phase controller reported failure");
+                if(was_projection_owner && !qkv_projection_owned)begin
+                    check(cache_committed && projection_idle && projection_reads_drained && !busy
+                          && physical_response.out_valid===5'd0 && !qkv_request.cmd_valid
+                          && !qkv_request.load_valid && qkv_request.out_ready===5'd0,
+                          "quiet single-fabric handoff before broker admission");
+                    $display("REAL_QKV_FABRIC_HANDOFF qkv_jobs=20 qkv_raw_values=5120 cache_vectors=80 attention_started=0");
+                end
+                if(qkv_projection_owned)check(!attention_response.cmd_ready && attention_response.out_valid===5'd0
+                    && !attention_response.load_error,"inactive broker gets no physical handshake");
+                else check(!qkv_response.cmd_ready && qkv_response.out_valid===5'd0 && !qkv_response.load_error,
+                           "inactive tensor engine gets no physical handshake");
+            end
+        end
+    end else begin : direct_attention
+        assign qkv_projection_owned=0;
+        assign generation_allowed=1;
+        assign broker_allowed=1;
+        assign retire_to_cache=cache_retire;
+        assign retire_request_ready=cache_retire_ready;
+        assign physical_request=attention_request;
+        assign attention_response=physical_response;
+        assign qkv_response='0;
+        assign owner_fault=0;
+    end
     tri_oracle_compute_fabric #(
         .AGGREGATOR_SIGN_BANK(1), .AGGREGATOR_MERGE_TABLE(1), .LOCAL_TOKEN_SIZES(1),
         .LOCAL_TOKEN_MERGE(1), .CORE_STRIP_PREDICTOR(1), .CORE_HEAD_PREDICTOR(1)
     ) fabric (
-        .clk, .rst_n, .load_valid(fabric_load_valid), .load_core(fabric_load_core),
-        .load_kind(fabric_load_kind), .load_addr(fabric_load_addr), .load_data(fabric_load_data),
-        .load_row_enable(fabric_load_rows), .load_error(fabric_load_error),
-        .cmd_valid(fabric_cmd_valid), .cmd_ready(fabric_cmd_ready), .cmd_clusters(fabric_cmd_clusters),
-        .cmd_weight(fabric_cmd_weight), .cmd_mask(fabric_cmd_mask), .cmd_activation(fabric_cmd_activation),
-        .cmd_output(fabric_cmd_output), .cmd_accumulate(fabric_cmd_accumulate), .cmd_reduce(fabric_cmd_reduce),
-        .core_score_select(fabric_core_select), .activation_reloaded(fabric_activation_reloaded),
-        .out_valid(fabric_out_valid), .out_ready(fabric_out_ready), .out_output(fabric_out_slot),
-        .out_data(fabric_out_data), .softmax_request, .softmax_response,
+        .clk, .rst_n(physical_request.rst_n), .load_valid(physical_request.load_valid), .load_core(physical_request.load_core),
+        .load_kind(physical_request.load_kind), .load_addr(physical_request.load_addr), .load_data(physical_request.load_data),
+        .load_row_enable(physical_request.load_rows), .load_error(physical_response.load_error),
+        .cmd_valid(physical_request.cmd_valid), .cmd_ready(physical_response.cmd_ready), .cmd_clusters(physical_request.cmd_clusters),
+        .cmd_weight(physical_request.cmd_weight), .cmd_mask(physical_request.cmd_mask), .cmd_activation(physical_request.cmd_activation),
+        .cmd_output(physical_request.cmd_output), .cmd_accumulate(physical_request.cmd_accumulate), .cmd_reduce(physical_request.cmd_reduce),
+        .core_score_select(physical_request.core_select), .activation_reloaded(physical_request.activation_reloaded),
+        .out_valid(physical_response.out_valid), .out_ready(physical_request.out_ready), .out_output(physical_response.out_output),
+        .out_data(physical_response.out_data), .softmax_request(physical_softmax_request), .softmax_response(physical_softmax_response),
         .merge_sign_data('0), .merge_sign_control('0), .merge_sign_counts(),
         .merge_table_request('0), .merge_table_word(), .token_sizes_request('0), .token_sizes_response(),
-        .merge_request('0), .merge_response(), .strip_rst_n(rst_n), .strip_request('0), .strip_response(),
+        .merge_request('0), .merge_response(), .strip_rst_n(physical_request.rst_n), .strip_request('0), .strip_response(),
         .head_request('0), .head_response()
     );
 
@@ -144,13 +211,11 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0);
         return word_out;
     endfunction
 
-    logic cache_start = 0, cache_retire = 0;
-    logic cache_initialized, cache_committed, cache_retire_ready;
 
     if (COMMITTED_INPUT) begin : real_cache
-        tri_oracle_trained_cache_broker_peer source (
+        tri_oracle_trained_cache_broker_peer #(.REAL_TENSOR(REAL_TENSOR)) source (
             .clk,.rst_n,.cancel,.row_done(done_valid && !done_error),
-            .start(cache_start),.retire_valid(cache_retire),.initialized(cache_initialized),
+            .start(cache_start),.retire_valid(retire_to_cache),.initialized(cache_initialized),
             .committed(cache_committed),.retire_ready(cache_retire_ready),
             .binding_tag(expected_tag),.binding_generation(32'h19000001),
             .binding_layer(5'd19),.binding_epoch(expected_epoch),
@@ -158,7 +223,8 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0);
             .tensor_req_key,.tensor_req_query,.tensor_req_epoch,.tensor_req_tag,
             .tensor_rsp_valid,.tensor_rsp_ready,.tensor_rsp_error,.tensor_rsp_kind,.tensor_rsp_head,
             .tensor_rsp_key,.tensor_rsp_size,.tensor_rsp_query,.tensor_rsp_epoch,.tensor_rsp_tag,
-            .tensor_rsp_value_exponent,.tensor_rsp_data
+            .tensor_rsp_value_exponent,.tensor_rsp_data,.qkv_request,.qkv_response,
+            .generation_allowed,.generation_started,.cache_idle,.cache_fault,.projection_idle,.projection_reads_drained
         );
         assign injected = 0;
         assign tensor_pending = 0;
@@ -415,11 +481,11 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0);
         expected_streaming = cfg_streaming;
         rst_n = 1;
         if (COMMITTED_INPUT) begin
-            do @(negedge clk); while (cache_initialized !== 1'b1);
+            do @(negedge clk); while (cache_initialized !== 1'b1 || generation_allowed !== 1'b1);
             cache_start = 1;
             @(negedge clk);
             cache_start = 0;
-            do @(negedge clk); while (cache_committed !== 1'b1);
+            do @(negedge clk); while (cache_committed !== 1'b1 || broker_allowed !== 1'b1);
         end
         @(negedge clk);
         cfg_valid = 1;
@@ -453,10 +519,14 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0);
         @(negedge clk);
         done_ready = 0;
         if (COMMITTED_INPUT) begin
-            check(cache_committed && cache_retire_ready, "cache generation lost before row closure");
+            check(cache_committed && retire_request_ready, "cache generation lost before row closure");
             cache_retire = 1;
             @(negedge clk);
             cache_retire = 0;
+            if (REAL_TENSOR) begin
+                do @(negedge clk); while (cache_committed || !qkv_projection_owned);
+                check(generation_allowed,"projection owner did not rearm after accepted generation retirement");
+            end
             check(!cache_committed, "committed cache generation did not retire");
         end
         $display("BROKER_CONTEXT_CASE_PASS case=%0d keys=%0d value_requests=%0d probabilities=%0d output_bytes=%0d common_unit=%0d injected=%0d",
@@ -505,7 +575,8 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0);
         if (COMMITTED_INPUT) begin
             check(!late_enabled && !late_only, "committed two-slot mode expects the rank-one trained fixture");
             run_case(TRAINED);
-            $display("JOINED_QKV_BROKER_SPOOL_PASS checked_codes=2048 raw_lanes=2048");
+            if(REAL_TENSOR) $display("JOINED_REAL_TENSOR_QKV_BROKER_SPOOL_PASS checked_codes=2048 raw_lanes=2048");
+            else $display("JOINED_QKV_BROKER_SPOOL_PASS checked_codes=2048 raw_lanes=2048");
         end else begin
             if (!late_only) begin
                 run_case(TRAINED);

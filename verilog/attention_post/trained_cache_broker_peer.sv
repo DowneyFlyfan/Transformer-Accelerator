@@ -4,7 +4,7 @@
 // Test-only connection of a real committed projection cache to the real broker.
 // The token-size owner is an external table read from the retained frame.
 // This module does not instantiate a compute fabric or supply Q, K or V bytes.
-module tri_oracle_trained_cache_broker_peer (
+module tri_oracle_trained_cache_broker_peer #(parameter bit REAL_TENSOR=0) (
     input logic clk, rst_n, cancel, row_done,
     input logic start, retire_valid,
     output logic initialized, committed, retire_ready,
@@ -28,7 +28,11 @@ module tri_oracle_trained_cache_broker_peer (
     output logic [15:0] tensor_rsp_query, tensor_rsp_epoch,
     output logic [31:0] tensor_rsp_tag,
     output logic signed [8:0] tensor_rsp_value_exponent,
-    output logic [511:0] tensor_rsp_data
+    output logic [511:0] tensor_rsp_data,
+    input logic generation_allowed,
+    output wire logic generation_started,cache_idle,cache_fault,projection_idle,projection_reads_drained,
+    output wire tri_oracle_fabric_owner_types::request_t qkv_request,
+    input wire tri_oracle_fabric_owner_types::response_t qkv_response
 );
     logic read_valid, read_ready, read_result_valid, read_result_ready, read_result_error;
     logic [31:0] read_tag, read_generation, read_result_tag, read_result_generation;
@@ -56,13 +60,17 @@ module tri_oracle_trained_cache_broker_peer (
     integer size_delay;
     logic reported;
 
-    tri_oracle_qkv_cache_path_fixture_v1 cache_owner (
+    assign cache_idle=!fixture_busy;
+    assign cache_fault=fixture_fault || fixture_reset_required;
+    tri_oracle_qkv_cache_path_fixture_v1 #(.REAL_TENSOR(REAL_TENSOR)) cache_owner (
         .clk,.rst_n,.start,.cancel,.start_tag(binding_tag),.start_generation(binding_generation),
         .start_epoch(binding_epoch),.scenario(4'd0),.initialized,.committed,.busy(fixture_busy),
         .fault(fixture_fault),.reset_required(fixture_reset_required),.retire_valid,.retire_ready,
         .read_valid,.read_ready,.read_tag,.read_generation,.read_layer,.read_epoch,.read_head,.read_slot,
         .read_result_valid,.read_result_ready,.read_result_error,.read_result_tag,.read_result_generation,
-        .read_result_layer,.read_result_epoch,.read_result_head,.read_result_slot,.read_result_unit,.read_result_data
+        .read_result_layer,.read_result_epoch,.read_result_head,.read_result_slot,.read_result_unit,.read_result_data,
+        .generation_allowed,.generation_started,.projection_idle,.projection_reads_drained,.qkv_request,.qkv_response,
+        .finished(),.finished_error()
     );
     tri_oracle_broker_qkv_reader reader (.*);
 
@@ -165,5 +173,8 @@ module tri_oracle_trained_cache_broker_peer (
 endmodule
 module tri_oracle_joined_qkv_broker_tb;
     tri_oracle_broker_context_spool_tb #(.COMMITTED_INPUT(1)) joined();
+endmodule
+module tri_oracle_joined_real_tensor_qkv_broker_tb;
+    tri_oracle_broker_context_spool_tb #(.COMMITTED_INPUT(1),.REAL_TENSOR(1)) joined();
 endmodule
 `default_nettype wire

@@ -4,7 +4,7 @@
 // Test-only shared fixture. The tensor-dot boundary uses two captured trained
 // rows; rotary/recode, acknowledged writer, membership and reads are actual RTL.
 // External storage is updated ONLY by successful actual write responses.
-module tri_oracle_qkv_cache_path_fixture_v1 (
+module tri_oracle_qkv_cache_path_fixture_v1 #(parameter bit REAL_TENSOR=0) (
     input wire logic clk, rst_n, start, cancel,
     input wire logic [31:0] start_tag, start_generation,
     input wire logic [15:0] start_epoch,
@@ -30,11 +30,17 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
     output wire logic [9:0] read_result_slot,
     output wire logic signed [8:0] read_result_unit,
     output wire logic [511:0] read_result_data,
-    output logic finished, finished_error
+    output logic finished, finished_error,
+    input logic generation_allowed,
+    output wire logic generation_started,projection_idle,projection_reads_drained,
+    output wire tri_oracle_fabric_owner_types::request_t qkv_request,
+    input wire tri_oracle_fabric_owner_types::response_t qkv_response
 );
     localparam logic [63:0] ACTIVATION_BASE=64'h10000000, WEIGHT_BASE=64'h20000000;
     localparam logic [63:0] CACHE_BASE=64'h30000000, CACHE_BYTES=64'd2621440;
     string fixture_dir;
+    logic fixture_loaded,provider_loaded,tensor_done_error;
+    logic [31:0] tensor_done_tag;
     logic [2047:0] raw_vectors[80];
     logic [511:0] expected_vectors[80], cosine[2], sine[2];
     logic [359:0] configuration[3];
@@ -90,6 +96,9 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
     logic [622:0] held_read;
     logic [64:0] held_done;
 
+    assign initialized=fixture_loaded && provider_loaded;
+    assign generation_started=cfg_valid && cfg_ready && generation_allowed;
+
     task automatic check(input logic condition, input string message);
         if (condition !== 1'b1)
             $fatal(1,"QKV_CACHE_PATH_ASSERT cycle=%0d scenario=%0d %s",cycles,mode,message);
@@ -104,7 +113,7 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
     endfunction
 
     initial begin
-        initialized=0;
+        fixture_loaded=0;
         if (!$value$plusargs("QKV_FIXTURE_DIR=%s",fixture_dir))
             $fatal(1,"+QKV_FIXTURE_DIR=<closed two-slot trained fixture> required");
         $readmemh({fixture_dir,"/raw32.hex"},raw_vectors);
@@ -115,18 +124,30 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
         foreach (raw_vectors[i]) check(!$isunknown({raw_vectors[i],expected_vectors[i]}),"complete trained raw/expected vectors");
         foreach (cosine[i]) check(!$isunknown({cosine[i],sine[i]}),"complete captured rotary coefficients");
         foreach (configuration[i]) check(!$isunknown(configuration[i]),"complete typed shift/unit metadata");
-        initialized=1;
+        fixture_loaded=1;
     end
 
-    assign tensor_cfg_ready=rst_n && tensor_state==0 && cycles%5!=1;
-    assign tensor_out_valid=tensor_state==1 && tensor_delay==0;
-    assign tensor_out_last=tensor_token==1;
-    assign tensor_out_tag=held_tensor_tag ^ ((mode==1 && tensor_jobs==1 && tensor_token==0)?32'd1:32'd0);
-    assign tensor_out_token=4'(tensor_token);
-    assign tensor_out_count=8'd128;
-    assign tensor_out_channels=held_channels;
-    assign tensor_out_data={raw_vectors[(tensor_head+1)*2+tensor_token],raw_vectors[tensor_head*2+tensor_token]};
-    assign tensor_done_valid=tensor_state==2;
+    if (REAL_TENSOR) begin : real_projection
+        tri_oracle_qkv_real_tensor_provider_tb provider (
+            .report_commit(committed && !reported),.*
+        );
+    end else begin : saved_projection
+        assign provider_loaded=1;
+        assign projection_idle=tensor_cfg_ready && !tensor_cfg_valid && !tensor_out_valid && !tensor_done_valid;
+        assign projection_reads_drained=1;
+        assign qkv_request='0;
+        assign tensor_done_tag=held_tensor_tag;
+        assign tensor_done_error=0;
+        assign tensor_cfg_ready=rst_n && tensor_state==0 && cycles%5!=1;
+        assign tensor_out_valid=tensor_state==1 && tensor_delay==0;
+        assign tensor_out_last=tensor_token==1;
+        assign tensor_out_tag=held_tensor_tag ^ ((mode==1 && tensor_jobs==1 && tensor_token==0)?32'd1:32'd0);
+        assign tensor_out_token=4'(tensor_token);
+        assign tensor_out_count=8'd128;
+        assign tensor_out_channels=held_channels;
+        assign tensor_out_data={raw_vectors[(tensor_head+1)*2+tensor_token],raw_vectors[tensor_head*2+tensor_token]};
+        assign tensor_done_valid=tensor_state==2;
+    end
     assign write_ready=rst_n && !write_pending && !write_rsp_valid && cycles%7!=2;
     assign memory_read_ready=rst_n && !read_pending && !memory_rsp_valid && cycles%6!=1;
     assign memory_rsp_last=memory_beat==7;
@@ -134,7 +155,7 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
     assign memory_rsp_error=inject_read_error && memory_beat==3;
 
     tri_oracle_attention_post_qkv_path_v1 dut (
-        .clk,.rst_n,.cancel,.cfg_valid,.cfg_ready,.cfg_tag(tag),.cfg_generation(generation),
+        .clk,.rst_n,.cancel,.cfg_valid(cfg_valid && generation_allowed),.cfg_ready,.cfg_tag(tag),.cfg_generation(generation),
         .cfg_layer(5'd19),.cfg_tokens(5'd2),.cfg_epoch(epoch),.cfg_slot(10'd0),
         .cfg_activation_base(ACTIVATION_BASE),.cfg_activation_bytes(64'd4096),
         .cfg_weight_base(WEIGHT_BASE),.cfg_weight_bytes(64'd5242880),
@@ -145,7 +166,7 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
         .tensor_cfg_valid,.tensor_cfg_ready,.tensor_cfg_tag,.tensor_cfg_tokens,.tensor_cfg_count,
         .tensor_cfg_channels,.tensor_cfg_keep,.tensor_cfg_activation_base,.tensor_cfg_weight_base,
         .tensor_out_valid,.tensor_out_last,.tensor_out_ready,.tensor_out_tag,.tensor_out_token,.tensor_out_count,
-        .tensor_out_channels,.tensor_out_data,.tensor_done_valid,.tensor_done_error(1'b0),.tensor_done_ready,.tensor_done_tag(held_tensor_tag),
+        .tensor_out_channels,.tensor_out_data,.tensor_done_valid,.tensor_done_error,.tensor_done_ready,.tensor_done_tag,
         .cache_write_valid(write_valid),.cache_write_ready(write_ready),.cache_write_address(write_address),
         .cache_write_data(write_data),.cache_write_length(write_length),.cache_write_rsp_valid(write_rsp_valid),
         .cache_write_rsp_error(write_rsp_error),.cache_write_rsp_ready(write_rsp_ready),
@@ -174,12 +195,13 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
             prior_write_stall<=0;prior_read_stall<=0;prior_done_stall<=0;held_write<=0;held_read<=0;held_done<=0;
             foreach (storage_valid[i]) begin storage_valid[i]<=0;storage[i]<=0;end
         end else begin
-            cycles<=cycles+1;check(cycles<2000000,"bounded fixture progress");
+            cycles<=cycles+1;check(cycles<(REAL_TENSOR ? 8000000 : 2000000),"bounded fixture progress");
             if (start===1'b1) begin
                 check(initialized && !started && !$isunknown({start_tag,start_generation,start_epoch,scenario}),"one known start generation");
+                if(REAL_TENSOR) check(scenario===4'd0,"real tensor variant admits only the healthy trained join");
                 started<=1;tag<=start_tag;generation<=start_generation;epoch<=start_epoch;mode<=scenario;cfg_valid<=1;
             end
-            if (cfg_valid && cfg_ready) begin cfg_valid<=0;cfg_seen<=1;end
+            if (generation_started) begin cfg_valid<=0;cfg_seen<=1;end
             if (cfg_seen && angle_ready) angle_owned<=1;
             if (angle_valid && angle_ready) begin angle_valid<=0;angle_index<=angle_index+1;end
             else if (!angle_valid && angle_owned && angle_index<2 && cycles%4!=1) angle_valid<=1;
@@ -191,15 +213,23 @@ module tri_oracle_qkv_cache_path_fixture_v1 (
                 for (int lane=0;lane<160;lane++)
                     check(tensor_cfg_channels[lane*16+:16] === (lane<128?16'(tensor_jobs*128+lane):16'd0),"exact output channel IDs/padding");
                 held_tensor_tag<=tensor_cfg_tag;held_channels<=tensor_cfg_channels;
-                tensor_head<=tensor_jobs*2;tensor_token<=0;tensor_delay<=2;tensor_state<=1;tensor_jobs<=tensor_jobs+1;
+                tensor_head<=tensor_jobs*2;tensor_token<=0;tensor_jobs<=tensor_jobs+1;
+                if(!REAL_TENSOR) begin tensor_delay<=2;tensor_state<=1;end
             end
-            if (tensor_state==1 && tensor_delay>0) tensor_delay<=tensor_delay-1;
+            if (!REAL_TENSOR && tensor_state==1 && tensor_delay>0) tensor_delay<=tensor_delay-1;
             if (tensor_out_valid && tensor_out_ready) begin
                 tensor_packets<=tensor_packets+1;
-                if (tensor_token==1) tensor_state<=2;
+                if (REAL_TENSOR) begin
+                    check(tensor_out_tag===tag && tensor_out_count===8'd128 && tensor_out_channels===held_channels
+                          && tensor_out_token===4'(tensor_token) && tensor_out_last===(tensor_token==1),"actual tensor output identity");
+                    for(int lane=0;lane<128;lane++)
+                        check(tensor_out_data[lane*32+:32]===raw_vectors[(tensor_head+lane/64)*2+tensor_token][(lane%64)*32+:32],
+                              "all actual hardware raw32 dots match independent comparison-only reference");
+                    tensor_token<=tensor_token+1;
+                end else if (tensor_token==1) tensor_state<=2;
                 else begin tensor_token<=1;tensor_delay<=2;end
             end
-            if (tensor_done_valid && tensor_done_ready) tensor_state<=0;
+            if (!REAL_TENSOR && tensor_done_valid && tensor_done_ready) tensor_state<=0;
             if (write_valid && write_ready) begin
                 head=(write_requests/4)*2+write_requests%2;token=(write_requests%4)/2;
                 index=storage_index(write_address);
@@ -308,7 +338,8 @@ module qkv_cache_path_tb;
         .read_valid,.read_ready,.read_tag,.read_generation,.read_layer,.read_epoch,.read_head,.read_slot,
         .read_result_valid,.read_result_ready,.read_result_error,.read_result_tag,.read_result_generation,
         .read_result_layer,.read_result_epoch,.read_result_head,.read_result_slot,.read_result_unit,.read_result_data,
-        .finished,.finished_error
+        .finished,.finished_error,.generation_allowed(1'b1),.generation_started(),
+        .projection_idle(),.projection_reads_drained(),.qkv_request(),.qkv_response('0)
     );
     always #5 clk=~clk;
     task automatic check(input logic condition,input string message);
