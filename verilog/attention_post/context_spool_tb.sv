@@ -7,6 +7,7 @@ module tri_oracle_context_spool_tb;
     localparam integer STRIDE = 4231;
     localparam integer MAX_CASES = 64;
     localparam integer MEMORY_BYTES = 65536;
+    localparam integer MEMORY_INDEX_WIDTH = $clog2(MEMORY_BYTES);
     localparam logic [63:0] SPOOL_BASE = 64'h1000;
     localparam logic [63:0] CODE_BASE = 64'h8000;
     logic clk, rst_n, cfg_valid, cfg_ready, cfg_error;
@@ -39,7 +40,7 @@ module tri_oracle_context_spool_tb;
     logic [7:0] staged [0:127];
     integer scratch_written [0:8447];
     integer output_written [0:2047];
-    integer current_case, scenario, vector_base, case_count, passed;
+    integer current_case, scenario, vector_base, case_count, selected_count, passed;
     integer cycles, context_acks, broker_acks, write_requests, read_requests;
     integer scratch_ack_bytes, output_ack_bytes, output_requests;
     integer write_beats, read_beats;
@@ -85,7 +86,7 @@ module tri_oracle_context_spool_tb;
         rd_data = 0;
         for (integer byte_lane = 0; byte_lane < 8; byte_lane = byte_lane + 1)
             if (read_active && read_address + 8*read_index + byte_lane < MEMORY_BYTES)
-                rd_data[8*byte_lane+:8] = memory[read_address + 8*read_index + byte_lane];
+                rd_data[8*byte_lane+:8] = memory[MEMORY_INDEX_WIDTH'(read_address + 8*read_index + byte_lane)];
         rd_error = read_error_pending;
         rd_last = read_last_pending || read_index == read_length - 1;
         // These are explicit external response faults.  The admitted request,
@@ -550,8 +551,16 @@ module tri_oracle_context_spool_tb;
         $readmemh(vector_path, vectors, 0, case_count*STRIDE-1);
         repeat (4) @(negedge clk);
         rst_n = 1;
-        for (integer index = 0; index < case_count; index = index + 1) run_case(index);
-        require(passed == case_count, "missing case result");
+        selected_count = 0;
+        for (integer index = 0; index < case_count; index = index + 1) begin
+            // A mapped cell circuit only promises defined behavior on binary
+            // inputs. Keep X injection in the default four-state RTL suite.
+            if ($test$plusargs("BINARY_INPUTS") &&
+                vectors[index*STRIDE+1] inside {14,15,16,17,23,26,28,31,32}) continue;
+            selected_count++;
+            run_case(index);
+        end
+        require(selected_count > 0 && passed == selected_count, "missing case result");
         $display("CONTEXT_SPOOL_TEST_PASS cases=%0d component_only=1", passed);
         $finish;
     end
