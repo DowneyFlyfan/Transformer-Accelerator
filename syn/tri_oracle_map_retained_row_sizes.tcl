@@ -1,8 +1,14 @@
-# Reuse the mapped position resolver and save each new stage of the size service.
+# Reuse an exported child netlist and checkpoint each new size-service stage.
 set root $::env(TRI_ORACLE_ROOT)
 set out $::env(TRI_ORACLE_SIZE_OUTPUT)
 set top tri_oracle_retained_row_sizes
 set child tri_oracle_retained_position_map
+set sources [list tri_oracle_retained_row_sizes]
+if {[info exists ::env(TRI_ORACLE_MAPPED_SIZE_SERVICE)]} {
+    set top tri_oracle_frame_token_sizes
+    set child tri_oracle_retained_row_sizes
+    set sources [list tri_oracle_merge_map_dispatch tri_oracle_frame_token_sizes]
+}
 set_db fail_on_error_mesg true
 set_db max_cpus [exec nproc]
 set_db auto_ungroup none
@@ -37,8 +43,12 @@ if {[info exists ::env(TRI_ORACLE_SIZE_CHECKPOINT)]} {
     if {[llength [get_db designs $top]] != 1} {error "Wrong parent checkpoint"}
 } else {
     read_libs [file join $root .cache physical library tcbn28hpcplusbwp12t40p140ssg0p9v125c.lib]
-    read_hdl -netlist $::env(TRI_ORACLE_MAPPED_POSITION)
-    read_hdl -sv [file join $root verilog attention_post tri_oracle_retained_row_sizes.sv]
+    if {$child eq "tri_oracle_retained_row_sizes"} {
+        read_hdl -netlist $::env(TRI_ORACLE_MAPPED_SIZE_SERVICE)
+    } else {
+        read_hdl -netlist $::env(TRI_ORACLE_MAPPED_POSITION)
+    }
+    foreach name $sources {read_hdl -sv [file join $root verilog attention_post ${name}.sv]}
     elaborate $top
     check_design -unresolved > $out/elaboration.rpt
     if {[check_design -unresolved -status]} {error "Unresolved elaborated modules"}

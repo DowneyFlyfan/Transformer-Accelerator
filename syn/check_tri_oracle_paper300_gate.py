@@ -1434,6 +1434,8 @@ def main():
             # Booleans from a placement receipt as substitutes for their proof.
             facts.update(dict.fromkeys(UNIMPLEMENTED_VERIFIERS, None))
             assert all(sha(name) == expected for name, expected in identities.items()), "Evidence changed during checking"
+    except FileNotFoundError as error:
+        errors.append(f"{type(error).__name__}: {error}")
     except Exception as error:
         errors.append(repr(error))
     checks = placement_checks(facts)
