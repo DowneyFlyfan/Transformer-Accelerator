@@ -265,11 +265,19 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0, R
         end
     end
 
+    // Each accepted probability is consumed by one subsequent value read. Pair
+    // these external transfers so the same checks run on mapped standard cells.
+    logic waiting_for_value, probability_last, core_mode;
+    logic [4:0] probability_owner;
     always @(posedge clk) begin : tensor_and_probability_observer
-        integer probability_head;
+        integer head, position, expected_owner, expected_key;
         if (!rst_n) begin
             cycles <= 0;
             probabilities <= 0;
+            waiting_for_value <= 0;
+            probability_owner <= 0;
+            probability_last <= 0;
+            core_mode <= 0;
             accepted_values <= 0;
             foreach (saw_value[h,k]) saw_value[h][k] <= 0;
             foreach (saw_key[h,k]) saw_key[h][k] <= 0;
@@ -278,20 +286,18 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0, R
         end else begin
             cycles <= cycles + 1;
             check(cycles < MAX_CASE_CYCLES, "per-case progress deadline");
+            if (cfg_valid && cfg_ready)
+                core_mode <= cfg_total_keys <= 128;
+            if (done_valid)
+                check(!waiting_for_value, "probability lacks a matching value read at completion");
             if (softmax_response.out_valid && softmax_request.out_ready) begin
-                // Read-only observation of the real broker's owner binding;
-                // neither the reference nor this counter drives a DUT port.
+                check(!waiting_for_value, "probabilities overtook a pending value read");
                 check(!$isunknown({softmax_request.owner,softmax_response.probability,
                                    softmax_response.out_last}) && softmax_request.owner < 20,
                       "unknown/out-of-range probability owner or payload");
-                probability_head = int'(dut.broker.wave_heads[softmax_request.owner]);
-                check(!$isunknown(dut.broker.wave_heads[softmax_request.owner]) &&
-                      probability_count[probability_head] < selected_count(probability_head),
-                      "extra probability for head");
-                check(softmax_response.out_last ===
-                      (probability_count[probability_head]+1 == selected_count(probability_head)),
-                      "probability LAST differs from actual selected-key count");
-                probability_count[probability_head] <= probability_count[probability_head] + 1;
+                waiting_for_value <= 1;
+                probability_owner <= softmax_request.owner;
+                probability_last <= softmax_response.out_last;
                 probabilities <= probabilities + 1;
             end
             if (tensor_req_valid && tensor_req_ready) begin
@@ -311,6 +317,23 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0, R
                     saw_key[tensor_req_head][tensor_req_key] <= 1;
                 end
                 if (tensor_req_kind == 2) begin
+                    head = int'(tensor_req_head);
+                    position = probability_count[head];
+                    // The fixture activates all 32 heads. Core-mode allocation
+                    // stripes heads across five clusters, then four cores.
+                    expected_owner = (head % 5) * 4;
+                    if (core_mode) expected_owner += (head % 20) / 5;
+                    check(waiting_for_value && int'(probability_owner) == expected_owner,
+                          "value read lacks its matching probability owner");
+                    expected_key = position;
+                    if (expected_streaming[head] && expected_keys > 64 && position >= 32)
+                        expected_key += expected_keys - 64;
+                    check(position < selected_count(head) && int'(tensor_req_key) == expected_key,
+                          "probability and value key order differ");
+                    check(probability_last === (position + 1 == selected_count(head)),
+                          "probability LAST differs from actual selected-key count");
+                    probability_count[head] <= position + 1;
+                    waiting_for_value <= 0;
                     check(selected_key(int'(tensor_req_head),int'(tensor_req_key)),
                           "value read outside head's selected first/last or retrieval set");
                     check(!saw_value[tensor_req_head][tensor_req_key], "duplicate value read");
