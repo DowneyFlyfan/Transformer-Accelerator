@@ -80,7 +80,11 @@ module trained_committed_frame_row_tb;
   logic [15:0] row_done_query,row_done_epoch;
   logic signed [9:0] row_done_unit;
   logic [7:0] error_code;
-  logic size_req_valid,size_req_ready,size_rsp_valid=0,size_rsp_ready;
+  logic size_req_valid,size_req_ready,size_rsp_valid,size_rsp_ready,size_rsp_error;
+`ifndef TRI_ORACLE_COMMITTED_LIVE_SIZES
+  initial size_rsp_valid=0;
+  assign size_rsp_error=0;
+`endif
   logic [31:0] size_req_tag,size_req_generation,size_rsp_tag,size_rsp_generation;
   logic [4:0] size_req_layer,size_rsp_layer;
   logic [15:0] size_req_epoch,size_rsp_epoch;
@@ -108,8 +112,11 @@ module trained_committed_frame_row_tb;
     .cfg_weight_units(config_row[3]),.cfg_output_units(config_row[4]),.cfg_spool_base(SCRATCH),.cfg_code_base(CODES),
     .all_contexts_collected(collected),.done_valid(row_done_valid),.done_error(row_done_error),.done_ready(row_done_ready),
     .done_tag(row_done_tag),.done_epoch(row_done_epoch),.done_query(row_done_query),.done_unit(row_done_unit),
-    .reset_required(row_fault),.busy(row_busy),.size_rsp_error(1'b0),.wr_error(1'b0),.rd_error(1'b0),.*
+    .reset_required(row_fault),.busy(row_busy),.size_rsp_error,.wr_error(1'b0),.rd_error(1'b0),.*
   );
+  `ifdef TRI_ORACLE_COMMITTED_LIVE_SIZES
+    `include "verilog/attention_post/committed_frame_online_sizes.svh"
+  `endif
     tri_oracle_compute_fabric #(
         .AGGREGATOR_SIGN_BANK(1), .AGGREGATOR_MERGE_TABLE(1), .LOCAL_TOKEN_SIZES(1),
         .LOCAL_TOKEN_MERGE(1), .CORE_STRIP_PREDICTOR(1), .CORE_HEAD_PREDICTOR(1)
@@ -123,9 +130,16 @@ module trained_committed_frame_row_tb;
         .core_score_select(fabric_request.core_select), .activation_reloaded(fabric_request.activation_reloaded),
         .out_valid(fabric_response.out_valid), .out_ready(fabric_request.out_ready), .out_output(fabric_response.out_output),
         .out_data(fabric_response.out_data), .softmax_request(softmax_request), .softmax_response(softmax_response),
+      `ifdef TRI_ORACLE_COMMITTED_LIVE_SIZES
+        .merge_sign_data(live_sign_data), .merge_sign_control('0), .merge_sign_counts(),
+        .merge_table_request('0), .merge_table_word(), .token_sizes_request(live_count_request), .token_sizes_response(live_count_response),
+        .merge_request(live_merge_request), .merge_response(live_merge_response),
+      `else
         .merge_sign_data('0), .merge_sign_control('0), .merge_sign_counts(),
         .merge_table_request('0), .merge_table_word(), .token_sizes_request('0), .token_sizes_response(),
-        .merge_request('0), .merge_response(), .strip_rst_n(fabric_request.rst_n), .strip_request('0), .strip_response(),
+        .merge_request('0), .merge_response(),
+      `endif
+        .strip_rst_n(fabric_request.rst_n), .strip_request('0), .strip_response(),
         .head_request('0), .head_response()
     );
 
@@ -141,7 +155,9 @@ module trained_committed_frame_row_tb;
   assign cache_write_ready=!cache_write_rsp_valid && cycles%5!=0; assign cache_write_rsp_error=0;
   assign memory_read_ready=!memory_rsp_valid && cycles%4!=2;
   assign memory_rsp_data=read_payload[64*read_beat+:64]; assign memory_rsp_last=read_beat==7; assign memory_rsp_error=0;
+  `ifndef TRI_ORACLE_COMMITTED_LIVE_SIZES
   assign size_req_ready=!size_rsp_valid && cycles%5!=2;
+  `endif
   assign wr_req_ready=!writing && !write_reply; assign wr_data_ready=writing && cycles%4!=0; assign wr_rsp_valid=write_reply;
   assign rd_req_ready=!reading; assign rd_rsp_valid=reading; assign rd_data=memory[read_word+scratch_beat];
   assign rd_last=scratch_beat==read_len-1;
@@ -189,6 +205,7 @@ module trained_committed_frame_row_tb;
             && read_result_unit===$signed(constants[1][9*int'(read_head)+:9]),"returned trained tensor identity, unit and bytes");
       read_results<=read_results+1;
     end
+    `ifndef TRI_ORACLE_COMMITTED_LIVE_SIZES
     if(size_req_valid && size_req_ready) begin
       check(frame_complete && size_req_slot<=280 && size_req_tag===TAG && size_req_generation===GENERATION
            && size_req_layer===5'd19 && size_req_epoch===EPOCH,"causal size lookup identity");
@@ -208,6 +225,7 @@ module trained_committed_frame_row_tb;
       size_reads<=size_reads+1; if(causal_sizes[index]>1) nonunit_sizes<=nonunit_sizes+1;
     end
     if(size_rsp_valid && size_rsp_ready) size_rsp_valid<=0;
+    `endif
     if(wr_req_valid && wr_req_ready) begin
       check(!$isunknown({wr_address,wr_length}) && wr_address[2:0]==0 &&
             ((wr_address>=SCRATCH && wr_address<SCRATCH+8192 && wr_address[6:0]==0 && wr_length==16) ||
@@ -297,6 +315,9 @@ module trained_committed_frame_row_tb;
     end
     check(frame_complete && acks==11240,"full trained cache acknowledged");
     reject(GENERATION+1,280); reject(GENERATION,281);
+    `ifdef TRI_ORACLE_COMMITTED_LIVE_SIZES
+    build_live_sizes();
+    `endif
     for(active_rank=low_rank;active_rank<high_rank;active_rank++) begin
       @(negedge clk); row_cycle_start=cycles;
       code_words=0; read_headers=0; read_beats=0; read_results=0; nonunit_sizes=0; size_reads=0; physical_commands=0;
@@ -316,7 +337,13 @@ module trained_committed_frame_row_tb;
         end
       end
       if(multiple_rows) config_row[5][9:0]=frame_units[active_rank];
-      row_query=16'(active_rank); row_position=positions[row_query]; row_generation=GENERATION; @(negedge clk); row_valid=1; #1ps; check(!row_cfg_error,"healthy row");
+      row_query=16'(active_rank);
+      `ifdef TRI_ORACLE_COMMITTED_LIVE_SIZES
+      prepare_live_row();
+      `else
+      row_position=positions[row_query];
+      `endif
+      row_generation=GENERATION; @(negedge clk); row_valid=1; #1ps; check(!row_cfg_error,"healthy row");
       do @(posedge clk); while(!row_ready);
       @(negedge clk); row_valid=0; row_generation='x; row_query='x; row_position='x;
       wait(row_done_valid===1'b1); @(negedge clk);
@@ -354,6 +381,9 @@ module trained_committed_frame_row_tb;
         $display("CAUSAL_ROW rank=%0d position=%0d reads=%0d pairs=%0d nonunit=%0d commands=%0d cycles=%0d",active_rank,positions[active_rank],read_headers,size_reads,nonunit_sizes,physical_commands,cycles-row_cycle_start);
       end
       row_done_ready=1; @(posedge clk); @(negedge clk); row_done_ready=0;
+      `ifdef TRI_ORACLE_COMMITTED_LIVE_SIZES
+      release_live_row();
+      `endif
     end
     retire_valid=1;
     do @(posedge clk); while(!retire_ready);

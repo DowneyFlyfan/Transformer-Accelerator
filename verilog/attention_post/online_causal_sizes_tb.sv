@@ -35,25 +35,15 @@ module tri_oracle_online_causal_sizes_tb;
     logic position_cfg=0, position_cfg_ready, capture_map=0, position_map_ready;
     logic position_frame_valid, position_map_error, position_req=0, position_req_ready;
     logic position_rsp, position_rsp_ready=0, position_error;
-    logic [31:0] requested_generation=GEN, position_tag, position_generation;
-    logic [15:0] requested_rank=0, position_epoch, position_rank;
-    logic [4:0] position_layer;
+    logic [31:0] requested_generation=GEN, scan_generation=GEN;
+    logic [15:0] requested_rank=0, response_rank;
+    logic service_owns_banks=0, service_query_valid, service_size_ready, service_req_ready, service_error, release_ready;
+    logic [9:0] service_query_position, test_slot=0;
+    logic [10:0] scan_position=0, response_position;
+    logic scan_valid=0, scan_ready=0;
+    integer service_lookups=0, rejected_lookups=0;
     logic [10:0] position_result, resolved_position=0;
     integer accepted_position_maps=0, resolved_positions=0;
-
-    tri_oracle_retained_position_map positions_from_merge (
-        .clk,.rst_n,.cfg_valid(position_cfg),.cfg_ready(position_cfg_ready),
-        .cfg_tag(TAG),.cfg_generation(GEN),.cfg_layer(5'd19),.cfg_epoch(EPOCH),
-        .cfg_frame_tokens(11'd281),.cfg_image_start(10'd5),
-        .map_valid(capture_map && merge_rsp.map_valid && count_rsp.map_ready),.map_ready(position_map_ready),
-        .map_index(merge_rsp.map_index),.map_origin(merge_rsp.map_origin),.map_last(merge_rsp.map_last),
-        .frame_valid(position_frame_valid),.map_error(position_map_error),
-        .req_valid(position_req),.req_ready(position_req_ready),.req_tag(TAG),.req_generation(requested_generation),
-        .req_layer(5'd19),.req_epoch(EPOCH),.req_rank(requested_rank),
-        .rsp_valid(position_rsp),.rsp_ready(position_rsp_ready),.rsp_error(position_error),
-        .rsp_tag(position_tag),.rsp_generation(position_generation),.rsp_layer(position_layer),.rsp_epoch(position_epoch),
-        .rsp_rank(position_rank),.rsp_position(position_result)
-    );
 
     always_comb begin
         merge_req='0;
@@ -65,8 +55,9 @@ module tri_oracle_online_causal_sizes_tb;
         count_req.frame_valid=start_frame;
         count_req.map_valid=merge_rsp.map_valid && (!capture_map || position_map_ready);
         count_req.map_origin=merge_rsp.map_origin;
-        count_req.map_last=merge_rsp.map_last; count_req.query_valid=native_query_valid;
-        count_req.query_position=native_query_position; count_req.out_ready=native_size_ready;
+        count_req.map_last=merge_rsp.map_last; count_req.query_valid=service_owns_banks ? service_query_valid : native_query_valid;
+        count_req.query_position=service_owns_banks ? service_query_position : native_query_position;
+        count_req.out_ready=service_owns_banks ? service_size_ready : native_size_ready;
     end
 
     tri_oracle_compute_fabric #(
@@ -96,7 +87,7 @@ module tri_oracle_online_causal_sizes_tb;
     logic [9:0] tensor_req_key=0,tensor_rsp_key,tensor_rsp_size,read_slot,size_req_slot;
     logic [15:0] tensor_rsp_query;
     logic [511:0] tensor_rsp_data;
-    logic read_valid,read_result_valid=0,read_result_ready,size_req_valid,size_rsp_valid=0,size_rsp_ready;
+    logic read_valid,read_result_valid=0,read_result_ready,size_req_valid,size_rsp_valid,size_rsp_ready;
     logic [31:0] read_tag,read_generation,size_req_tag,size_req_generation;
     logic [4:0] read_layer,size_req_layer;
     logic [15:0] read_epoch,size_req_epoch;
@@ -107,6 +98,31 @@ module tri_oracle_online_causal_sizes_tb;
     logic [15:0] held_read_epoch,held_size_epoch;
     logic [5:0] held_read_head;
     logic [511:0] held_key_word;
+    tri_oracle_retained_row_sizes row_sizes (
+        .clk,.rst_n,.cfg_valid(position_cfg),.cfg_ready(position_cfg_ready),
+        .cfg_tag(TAG),.cfg_generation(GEN),.cfg_layer(5'd19),.cfg_epoch(EPOCH),
+        .cfg_frame_tokens(11'd281),.cfg_image_start(10'd5),
+        .map_valid(capture_map && merge_rsp.map_valid && count_rsp.map_ready),.map_ready(position_map_ready),
+        .map_index(merge_rsp.map_index),.map_origin(merge_rsp.map_origin),.map_last(merge_rsp.map_last),
+        .frame_valid(position_frame_valid),.map_error(position_map_error),
+        .prepare_valid(position_req),.prepare_ready(position_req_ready),.prepare_tag(TAG),
+        .prepare_generation(requested_generation),.prepare_layer(5'd19),.prepare_epoch(EPOCH),.prepare_query(requested_rank),
+        .prepared(position_rsp),.prepared_error(position_error),.prepared_position(position_result),
+        .release_valid(position_rsp_ready),.release_ready(release_ready),
+        .native_query_valid(service_query_valid),.native_query_ready(count_rsp.query_ready && service_owns_banks),
+        .native_query_position(service_query_position),.native_size_valid(count_rsp.out_valid && service_owns_banks),
+        .native_size_ready(service_size_ready),.native_size_count(count_rsp.out_count),.native_size_last(count_rsp.out_last),
+        .native_error(count_rsp.error),
+        .size_req_valid(exercising_reader ? size_req_valid : scan_valid),.size_req_ready(service_req_ready),
+        .size_req_tag(exercising_reader ? size_req_tag : TAG),.size_req_generation(exercising_reader ? size_req_generation : scan_generation),
+        .size_req_layer(exercising_reader ? size_req_layer : 5'd19),.size_req_epoch(exercising_reader ? size_req_epoch : EPOCH),
+        .size_req_query(16'(rank)),.size_req_position(exercising_reader ? resolved_position : scan_position),
+        .size_req_slot(exercising_reader ? size_req_slot : test_slot),
+        .size_rsp_valid,.size_rsp_ready(exercising_reader ? size_rsp_ready : scan_ready),.size_rsp_error(service_error),
+        .size_rsp_tag(held_size_tag),.size_rsp_generation(held_size_generation),.size_rsp_layer(held_size_layer),
+        .size_rsp_epoch(held_size_epoch),.size_rsp_query(response_rank),.size_rsp_position(response_position),
+        .size_rsp_slot(held_size_slot),.size_rsp_size(held_size)
+    );
     tri_oracle_broker_qkv_reader reader (
         .clk,.rst_n,.cancel(1'b0),.busy(),.binding_valid(exercising_reader),.binding_tag(TAG),
         .binding_generation(GEN),.binding_layer(5'd19),.binding_epoch(EPOCH),
@@ -120,8 +136,8 @@ module tri_oracle_online_causal_sizes_tb;
         .read_result_generation(held_read_generation),.read_result_layer(held_read_layer),
         .read_result_epoch(held_read_epoch),.read_result_head(held_read_head),.read_result_slot(held_read_slot),
         .read_result_unit(9'sd0),.read_result_data(held_key_word),
-        .size_req_valid,.size_req_ready(!size_rsp_valid),.size_req_tag,.size_req_generation,.size_req_layer,
-        .size_req_epoch,.size_req_slot,.size_rsp_valid,.size_rsp_ready,.size_rsp_error(1'b0),
+        .size_req_valid,.size_req_ready(service_req_ready && exercising_reader),.size_req_tag,.size_req_generation,.size_req_layer,
+        .size_req_epoch,.size_req_slot,.size_rsp_valid(size_rsp_valid && exercising_reader),.size_rsp_ready,.size_rsp_error(service_error),
         .size_rsp_tag(held_size_tag),.size_rsp_generation(held_size_generation),.size_rsp_layer(held_size_layer),
         .size_rsp_epoch(held_size_epoch),.size_rsp_slot(held_size_slot),.size_rsp_size(held_size)
     );
@@ -156,14 +172,10 @@ module tri_oracle_online_causal_sizes_tb;
             held_read_slot<=read_slot; read_result_valid<=1;
         end
         if(read_result_valid && read_result_ready) read_result_valid<=0;
-        if(size_req_valid && !size_rsp_valid) begin
+        if(exercising_reader && size_req_valid && service_req_ready) begin
             check(done && !error && size_req_slot<=rank && size_req_tag===TAG && size_req_generation===GEN &&
                   size_req_layer===5'd19 && size_req_epoch===EPOCH,"unbound causal Size read");
-            held_size_tag<=size_req_tag; held_size_generation<=size_req_generation; held_size_layer<=size_req_layer;
-            held_size_epoch<=size_req_epoch; held_size_slot<=size_req_slot; held_size<=selected_size[0];
-            size_rsp_valid<=1;
         end
-        if(size_rsp_valid && size_rsp_ready) size_rsp_valid<=0;
         if(norm_req.in_valid && norm_rsp.in_ready) begin
             check(!tensor_rsp_error && tensor_rsp_query===16'(rank) && tensor_rsp_key===tensor_req_key &&
                   tensor_rsp_data===key_words[tensor_req_key] &&
@@ -190,20 +202,39 @@ module tri_oracle_online_causal_sizes_tb;
     endtask
 
     task automatic resolve_rank(input integer wanted,input logic [31:0] gen_id,input logic expect_error);
-        @(negedge clk); requested_rank=16'(wanted); requested_generation=gen_id; position_req=1;
+        @(negedge clk); service_owns_banks=1; requested_rank=16'(wanted); requested_generation=gen_id; position_req=1;
         do @(posedge clk); while(!position_req_ready);
         @(negedge clk); position_req=0;
         while(!position_rsp) @(negedge clk);
         repeat(2) begin
-            check(position_rsp && position_error===expect_error &&
-                  {position_tag,position_generation,position_layer,position_epoch,position_rank}===
-                  {TAG,gen_id,5'd19,EPOCH,16'(wanted)},"held position response metadata");
+            check(position_rsp && position_error===expect_error,"held prepared row");
             if(!expect_error) check(position_result===position[wanted],"hardware original position differs");
             else check(position_result===0,"rejected position response carried data");
             @(negedge clk);
         end
         if(!expect_error) begin resolved_position=position_result; resolved_positions++; end
-        position_rsp_ready=1; @(negedge clk); position_rsp_ready=0;
+        service_owns_banks=0;
+        if(expect_error) begin
+            check(release_ready,"bad row must be releasable");
+            position_rsp_ready=1; @(negedge clk); position_rsp_ready=0;
+        end
+    endtask
+
+    task automatic check_size(input int key,input logic [10:0] original,input logic [31:0] gen_id,input bit reject);
+        @(negedge clk); test_slot=10'(key); scan_position=original; scan_generation=gen_id; scan_valid=1;
+        do @(posedge clk); while(!service_req_ready);
+        @(negedge clk); scan_valid=0;
+        while(!size_rsp_valid) @(negedge clk);
+        if(key%13==0) @(negedge clk);
+        check(size_rsp_valid && !release_ready && service_error===reject && response_rank===16'(rank) &&
+              response_position===original && held_size_tag===TAG && held_size_generation===gen_id &&
+              held_size_layer===5'd19 && held_size_epoch===EPOCH && held_size_slot===10'(key),"registered size binding");
+        if(reject) begin check(held_size===0,"bad size reply"); rejected_lookups++; end
+        else begin
+            check(held_size===size_gold[rank*(rank+1)/2+key] && held_size===selected_size[0],"prepared causal size");
+            service_lookups++;
+        end
+        scan_ready=1; @(negedge clk); scan_ready=0;
     endtask
 
     task automatic check_normalizer(input integer offset);
@@ -262,20 +293,29 @@ module tri_oracle_online_causal_sizes_tb;
             for(int k=0;k<=rank;k++) begin
                 scan_slot=9'(k); #1ps;
                 check(selected_size[0]===size_gold[checked_sizes] && selected_size[0]>0,"wrong compact-key lookup");
+                check_size(k,resolved_position,GEN,0);
                 if(selected_size[0]>1) nonunit++;
                 checked_sizes++;
             end
             @(negedge clk);
+            if(rank==150) begin
+                check_size(127,resolved_position+1'b1,GEN,1);
+                check_size(127,resolved_position,GEN+1,1);
+                check_size(151,resolved_position,GEN,1);
+            end
             if(rank==150 || rank==280) check_normalizer(rank==150 ? 0 : 151);
-            done_ready=1; @(negedge clk); done_ready=0;
+            check(release_ready,"prepared row must drain before release");
+            position_rsp_ready=1; done_ready=1; @(negedge clk); done_ready=0; position_rsp_ready=0;
         end
         check(checked_sizes==39621 && nonunit==16738 && taken_sizes==432 && probabilities==432,
               "missing actual lookup or normalized consumption");
         check(resolved_positions==281,"missing hardware-derived original positions");
+        check(service_lookups==39621 && rejected_lookups==3,"missing bound size coverage");
+        $display("RETAINED_ROW_SIZES_PASS lookups=%0d rejected=%0d normalized=%0d",service_lookups,rejected_lookups,probabilities);
         $display("RETAINED_POSITIONS_PASS maps=%0d positions=%0d rejected=2",accepted_position_maps,resolved_positions);
         $display("ONLINE_CAUSAL_SIZE_PASS layers=20 signs=%0d maps=%0d queries=281 lookups=%0d nonunit=%0d key_size_handshakes=%0d probabilities=%0d",signs,maps,checked_sizes,nonunit,taken_sizes,probabilities);
         $finish;
     end
-    initial begin repeat(750000) @(posedge clk); $fatal(1,"ONLINE_CAUSAL_SIZE_WATCHDOG"); end
+    initial begin repeat(1100000) @(posedge clk); $fatal(1,"ONLINE_CAUSAL_SIZE_WATCHDOG"); end
 endmodule
 `default_nettype wire

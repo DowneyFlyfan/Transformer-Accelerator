@@ -57,7 +57,7 @@ def verify_rows(work, comparisons, reference, first, stop, log):
                       payload_sha256=file_hash(trace))
 
 
-def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None):
+def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None, online_merge=None):
     work, frame, row = (p.resolve() for p in (work, frame, row))
     _, frame_files = inputs(frame, 'fixture.json', FRAME_SHA, 'files', ('expected.hex','constants.hex','bias.hex'))
     reference, row_files = inputs(row, 'reference.json', ROW_SHA, 'artifact_sha256',
@@ -74,6 +74,23 @@ def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None
         lines.append(f'`include "verilog/attention_post/{name}.sv"')
     args=[f'+FRAME={frame}',f'+ROW={row}',f'+CAUSAL={causal}',f'+FAULT={fault}']
     metadata=dict(frame_files=frame_files,row_files=row_files,causal_files=causal_files,size_fault_mode=fault,frame_manifest=FRAME_SHA,row_manifest=ROW_SHA)
+    if online_merge is not None:
+        if comparisons is None or fault:
+            raise ValueError('The live merge test requires a healthy trained comparison interval')
+        online_merge = online_merge.resolve(strict=True)
+        merge_files = {
+            'signs.hex': '65c1f84dbf101dc8039fbdafbc93466d05fc6315836b00001bc71e42455916ca',
+            'map.hex': 'd585553241cd1bb93cd484d877b6711fa06c180a35743fde4c6a8cee499ab2ad',
+            'sign_counts.hex': '2898a20e7c0613e7b096c7481667c4828bf7329cb84b6c45c2ecf860f8172d79',
+        }
+        if any(file_hash(online_merge / name) != sha for name, sha in merge_files.items()):
+            raise ValueError('Changed trained merge stimulus or reference map')
+        source_dir = Path(__file__).resolve().parents[1] / 'verilog/attention_post'
+        metadata.update(online_merge_files=merge_files, online_driver_sha256=file_hash(source_dir/'committed_frame_online_sizes.svh'))
+        lines[:0] = ['`define TRI_ORACLE_COMMITTED_LIVE_SIZES',
+                     '`include "verilog/attention_post/tri_oracle_retained_position_map.sv"',
+                     '`include "verilog/attention_post/tri_oracle_retained_row_sizes.sv"']
+        args.append(f'+MERGE_SOURCE={online_merge}')
     if comparisons is not None:
         if fault or first is None or stop is None or not 0<=first<stop<=281:
             raise ValueError('Choose a healthy nonempty interval in the trained frame')
@@ -107,6 +124,13 @@ def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None
         passed=correct and native['exit']==0 and not set(warning_codes)-{'NODNTW'} and not re.search(r'\*[EF],',log)
         result.update(passed=passed,observed=observations,expected_cache_reads=sum(x['cache_reads'] for x in all_rows['rows_detail'][first:stop]),
                       expected_size_reads=sum(x['pairs'] for x in all_rows['rows_detail'][first:stop]))
+        if online_merge is not None:
+            live = re.findall(r'^LIVE_SIZE_ROW rank=(\d+) position=(\d+) maps=(\d+) sizes=(\d+) nonunit=(\d+)$',log,re.M)
+            expected_live = [(r['rank'],r['original_position'],576,r['pairs'],r['nonunit_sizes'])
+                             for r in all_rows['rows_detail'][first:stop]]
+            passed = bool(passed and [tuple(map(int, values)) for values in live] == expected_live)
+            result.update(passed=passed, hardware_size_rows=len(live),
+                          scope='Captured trained projections, head choices and signs. The shared fabric merges tokens, resolves original positions, supplies causal sizes and publishes attention through the acknowledged memory interface.')
     (work/'qualification.json').write_text(json.dumps(result,indent=2)+'\n')
     print(json.dumps(result),flush=True)
     return passed
@@ -120,5 +144,6 @@ if __name__=='__main__':
     parser.add_argument('--comparisons',type=Path)
     parser.add_argument('--first',type=int)
     parser.add_argument('--stop',type=int)
+    parser.add_argument('--online-merge',type=Path,help='Drive the physical merge and size banks from the trained sign fixture')
     args=parser.parse_args()
-    raise SystemExit(0 if run(args.work,args.frame,args.row,args.causal,args.fault,args.comparisons,args.first,args.stop) else 1)
+    raise SystemExit(0 if run(args.work,args.frame,args.row,args.causal,args.fault,args.comparisons,args.first,args.stop,args.online_merge) else 1)
