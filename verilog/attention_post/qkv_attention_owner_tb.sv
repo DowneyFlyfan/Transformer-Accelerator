@@ -5,6 +5,7 @@ module tri_oracle_qkv_attention_owner_tb;
     logic projection_idle=1,projection_reads_drained=1,fabric_quiet,broker_started=0,broker_busy=0,broker_completed=0;
     logic retire_request=0,cache_retire_ready=0,generation_allowed,broker_allowed,retire_request_ready;
     logic cache_retire_valid,projection_owned,reset_required;
+    logic [10:0] cfg_frame_tokens=0,committed_frame_tokens=0;
     logic result_pending=0,command_pending=0;
     tri_oracle_fabric_owner_types::request_t projection_request,attention_request,fabric_request;
     tri_oracle_fabric_owner_types::response_t fabric_response,projection_response,attention_response;

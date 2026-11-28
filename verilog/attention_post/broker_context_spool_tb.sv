@@ -87,7 +87,8 @@ module tri_oracle_broker_context_spool_tb #(parameter bit COMMITTED_INPUT = 0, R
             .fabric_request(physical_request),.fabric_response(physical_response),
             .attention_response,.projection_response(qkv_response),
             .attention_softmax_request(softmax_request),.attention_softmax_response(softmax_response),
-            .fabric_softmax_request(physical_softmax_request),.fabric_softmax_response(physical_softmax_response)
+            .fabric_softmax_request(physical_softmax_request),.fabric_softmax_response(physical_softmax_response),
+            .cfg_frame_tokens(11'd0),.committed_frame_tokens(11'd0)
         );
         logic was_projection_owner;
         always @(posedge clk) begin

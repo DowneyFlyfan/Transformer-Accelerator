@@ -6,7 +6,7 @@
 // A fault fences new generation/row admission without withdrawing the selected
 // producer's legal low-level transport; that producer remains responsible for
 // its own fault/drain protocol.
-module tri_oracle_qkv_attention_fabric (
+module tri_oracle_qkv_attention_fabric #(parameter bit FRAME_APPEND=0) (
     input wire logic clk, rst_n, cancel, hard_fault,
     input wire logic generation_started, cache_committed, cache_idle,
     input wire logic projection_idle, projection_reads_drained,
@@ -21,7 +21,8 @@ module tri_oracle_qkv_attention_fabric (
     input wire tri_oracle_wac_softmax_types::request_t attention_softmax_request,
     output tri_oracle_wac_softmax_types::request_t fabric_softmax_request,
     input wire tri_oracle_wac_softmax_types::response_t fabric_softmax_response,
-    output tri_oracle_wac_softmax_types::response_t attention_softmax_response
+    output tri_oracle_wac_softmax_types::response_t attention_softmax_response,
+    input wire logic [10:0] cfg_frame_tokens, committed_frame_tokens
 );
     logic fabric_quiet, softmax_active, softmax_unknown, invalid_softmax_request;
     logic route_softmax;
@@ -51,11 +52,12 @@ module tri_oracle_qkv_attention_fabric (
         fabric_response.out_valid=='0 && !fabric_softmax_request.cfg_valid &&
         !fabric_softmax_request.in_valid && !fabric_softmax_request.out_ready &&
         !fabric_softmax_response.out_valid;
-    tri_oracle_qkv_attention_owner controller (
+    tri_oracle_qkv_attention_owner #(.FRAME_APPEND(FRAME_APPEND)) controller (
         .clk,.rst_n,.cancel,.hard_fault(hard_fault || invalid_softmax_request),
         .generation_started,.cache_committed,.cache_idle,.projection_idle,.projection_reads_drained,.fabric_quiet,
         .broker_started,.broker_busy,.broker_completed,.retire_request,.cache_retire_ready,
-        .generation_allowed,.broker_allowed,.retire_request_ready,.cache_retire_valid,.projection_owned,.reset_required
+        .generation_allowed,.broker_allowed,.retire_request_ready,.cache_retire_valid,.projection_owned,.reset_required,
+        .cfg_frame_tokens,.committed_frame_tokens
     );
     tri_oracle_fabric_owner_mux mux (
         .rst_n,.projection_owned,.attention_request,.projection_request,.fabric_request,.fabric_response,

@@ -3,8 +3,9 @@
 // Actual projection producer -> actual acknowledged cache writer -> guarded
 // external-memory reader. The tensor engine and physical memory remain caller
 // owned. Read membership means this ONE committed contiguous job, not a full
-// retained frame, causal Size truth, attention completion, or POST completion.
-module tri_oracle_attention_post_qkv_path_v1 (
+// retained frame unless FRAME_APPEND explicitly enables contiguous batches.
+// Neither mode establishes causal Size truth, attention or POST completion.
+module tri_oracle_attention_post_qkv_path_v1 #(parameter bit FRAME_APPEND=0) (
   input logic clk,rst_n,cancel,
   input logic cfg_valid,output logic cfg_ready,
   input logic [31:0] cfg_tag,cfg_generation,
@@ -35,7 +36,7 @@ module tri_oracle_attention_post_qkv_path_v1 (
   output logic done_valid,done_error,input logic done_ready,
   output logic [31:0] done_tag,done_generation,
   output logic committed_valid,output logic [9:0] committed_first_slot,
-  output logic [4:0] committed_tokens,
+  output logic [(FRAME_APPEND ? 11 : 5)-1:0] committed_tokens,
   input logic retire_valid,output logic retire_ready,
   input logic read_valid,output logic read_ready,
   input logic [31:0] read_tag,read_generation,input logic [4:0] read_layer,
@@ -118,7 +119,7 @@ module tri_oracle_attention_post_qkv_path_v1 (
     .tensor_out_valid,.tensor_out_last,.tensor_out_ready,.tensor_out_tag,.tensor_out_token,.tensor_out_count,
     .tensor_out_channels,.tensor_out_data,.tensor_done_valid,.tensor_done_error,.tensor_done_ready,.tensor_done_tag
   );
-  tri_oracle_committed_qkv_cache_v1 cache (
+  tri_oracle_committed_qkv_cache_v1 #(.FRAME_APPEND(FRAME_APPEND)) cache (
     .clk,.rst_n,.cancel(core_cancel),.cfg_valid,.cfg_ready,.cfg_tag,.cfg_generation,.cfg_layer,.cfg_tokens,.cfg_epoch,.cfg_slot,
     .cfg_activation_base,.cfg_activation_bytes,.cfg_weight_base,.cfg_weight_bytes,.cfg_cache_base,.cfg_cache_bytes,
     .cfg_shifts,.cfg_shift_biases,.cfg_head_units,

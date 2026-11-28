@@ -9,6 +9,7 @@ module tri_oracle_qkv_attention_fabric_tb;
     logic retire_request=0,cache_retire_ready=0;
     logic generation_allowed,broker_allowed,retire_request_ready,cache_retire_valid;
     logic projection_owned,reset_required;
+    logic [10:0] cfg_frame_tokens=0,committed_frame_tokens=0;
     tri_oracle_fabric_owner_types::request_t attention_request,projection_request,fabric_request;
     tri_oracle_fabric_owner_types::response_t fabric_response,attention_response,projection_response;
     tri_oracle_wac_softmax_types::request_t attention_softmax_request,fabric_softmax_request;

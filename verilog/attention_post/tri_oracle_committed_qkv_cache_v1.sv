@@ -1,10 +1,13 @@
 `timescale 1ns/1ps
 `default_nettype none
-// One admitted projection job: all40 heads,1..16 contiguous cache slots.
+// Default: one admitted projection job, all40 heads and1..16 cache slots.
+// FRAME_APPEND admits contiguous batches of that SAME frame after publication
+// and read drain. Membership is hidden during append, and any failed append
+// poisons the complete frame. Payload remains in the same external memory.
 // Vector payload lives ONLY in caller-owned external memory. This module owns
 // the real legacy writer and a single512-bit read-response register, no SRAM.
 // No original-position or causal-Size truth is invented by this raw cache path.
-module tri_oracle_committed_qkv_cache_v1 (
+module tri_oracle_committed_qkv_cache_v1 #(parameter bit FRAME_APPEND=0) (
   input logic clk,rst_n,cancel,
   input logic cfg_valid,output logic cfg_ready,
   input logic [31:0] cfg_tag,cfg_generation,
@@ -33,7 +36,7 @@ module tri_oracle_committed_qkv_cache_v1 (
   output logic done_valid,done_error,input logic done_ready,
   output logic [31:0] done_tag,done_generation,
   output logic committed_valid,output logic [9:0] committed_first_slot,
-  output logic [4:0] committed_tokens,
+  output logic [(FRAME_APPEND ? 11 : 5)-1:0] committed_tokens,
   input logic retire_valid,output logic retire_ready,
   input logic read_valid,output logic read_ready,
   input logic [31:0] read_tag,read_generation,input logic [4:0] read_layer,
@@ -58,6 +61,9 @@ module tri_oracle_committed_qkv_cache_v1 (
   logic [4:0] layer,tokens;
   logic [15:0] epoch;
   logic [9:0] first_slot;
+  logic [9:0] frame_first_slot;
+  logic [10:0] frame_tokens;
+  logic [63:0] weight_bytes;
   logic [63:0] activation_base,weight_base,cache_base,cache_bytes;
   logic [239:0] shifts;
   logic [95:0] biases;
@@ -80,6 +86,10 @@ module tri_oracle_committed_qkv_cache_v1 (
   logic [511:0] read_buffer;
   logic [63:0] read_address;
   logic producer_fire,store_fire,write_fire,write_rsp_fire;
+  logic [10:0] visible_first_slot,visible_slot_end;
+
+  assign visible_first_slot=FRAME_APPEND ? {1'b0,frame_first_slot}:{1'b0,first_slot};
+  assign visible_slot_end=visible_first_slot+(FRAME_APPEND ? frame_tokens:11'(tokens));
 
   logic unknown_config;
   logic unknown_write;
@@ -122,7 +132,9 @@ module tri_oracle_committed_qkv_cache_v1 (
   // Request/address producers read saved registers only. No return-response
   // process drives these fields, and no producer valid is cancelled by fault.
   always_comb begin
-    cfg_ready=rst_n===1'b1 && state==Idle && !fault_q && cancel===1'b0 && !raw_fault;
+    cfg_ready=rst_n===1'b1 && (state==Idle ||
+      (FRAME_APPEND && state==Visible && read_state==ReadIdle && retire_valid===1'b0)) &&
+      !fault_q && cancel===1'b0 && !raw_fault;
     producer_cfg_valid=state==Launch && !producer_sent;
     producer_cfg_tag=tag;producer_cfg_tokens=tokens;
     producer_cfg_activation_base=activation_base;producer_cfg_weight_base=weight_base;
@@ -136,9 +148,11 @@ module tri_oracle_committed_qkv_cache_v1 (
     cache_write_length=5'd8;cache_write_rsp_ready=s_write_rsp_ready;
     done_valid=state==Finish;done_tag=tag;done_generation=generation;
     committed_valid=state==Visible && !fault_q && cancel===1'b0;
-    committed_first_slot=first_slot;committed_tokens=tokens;
+    committed_first_slot=FRAME_APPEND ? frame_first_slot:first_slot;
+    committed_tokens=FRAME_APPEND ? frame_tokens:tokens;
     retire_ready=state==Visible && read_state==ReadIdle && !fault_q && cancel===1'b0;
-    read_ready=state==Visible && read_state==ReadIdle && !fault_q && !raw_fault && cancel===1'b0 && retire_valid===1'b0;
+    read_ready=state==Visible && read_state==ReadIdle && !fault_q && !raw_fault && cancel===1'b0 &&
+      retire_valid===1'b0 && (!FRAME_APPEND || cfg_valid===1'b0);
     read_result_valid=read_state==ReadReply;read_result_data=read_buffer;
     memory_read_valid=read_state==ReadIssue;memory_read_address=read_address;memory_read_length=5'd8;
     memory_rsp_ready=read_state==ReadWait || read_state==ReadDrain;
@@ -167,8 +181,16 @@ module tri_oracle_committed_qkv_cache_v1 (
       activation_end[64] || weight_end[64] || cache_end[64] || required_cache_end[64] || required_cache_end>cache_end ||
       !disjoint(cfg_activation_base,cfg_activation_bytes,cfg_weight_base,cfg_weight_bytes) ||
       !disjoint(cfg_activation_base,cfg_activation_bytes,cfg_cache_base,cfg_cache_bytes) ||
-      !disjoint(cfg_weight_base,cfg_weight_bytes,cfg_cache_base,cfg_cache_bytes) ||
-      (generation_seen && cfg_generation<=last_generation);
+      !disjoint(cfg_weight_base,cfg_weight_bytes,cfg_cache_base,cfg_cache_bytes);
+    if(FRAME_APPEND && state==Visible)begin
+      cfg_bad=cfg_bad || {1'b0,cfg_slot}!=visible_slot_end ||
+        cfg_tag!=tag || cfg_generation!=generation || cfg_layer!=layer || cfg_epoch!=epoch ||
+        cfg_head_units!=units || cfg_shifts!=shifts ||
+        cfg_weight_base!=weight_base || cfg_weight_bytes!=weight_bytes ||
+        cfg_cache_base!=cache_base || cfg_cache_bytes!=cache_bytes;
+      // Token biases and rotary coefficients belong to THIS batch. Requiring
+      // the first batch's bias vector here would corrupt calibrated frames.
+    end else cfg_bad=cfg_bad || (generation_seen && cfg_generation<=last_generation);
     expected_head=0;expected_token=0;expected_write_address=cache_base;
     if(tokens!=0)begin
       expected_head=6'((int'(requests)/(2*int'(tokens)))*2+(int'(requests)%2));
@@ -179,7 +201,7 @@ module tri_oracle_committed_qkv_cache_v1 (
 
   always_comb begin
     raw_fault=cancel!==1'b0;raw_quarantine=cancel!==1'b0 && cancel!==1'b1;
-    if(state==Idle && cfg_valid!==1'b0 && cfg_valid!==1'b1)begin raw_fault=1;raw_quarantine=1;end
+    if((state==Idle || (FRAME_APPEND && state==Visible)) && cfg_valid!==1'b0 && cfg_valid!==1'b1)begin raw_fault=1;raw_quarantine=1;end
     if(state==Produce && source_valid!==1'b0 && source_valid!==1'b1)begin raw_fault=1;raw_quarantine=1;end
     if(state==Produce && source_valid===1'b1 && source_unknown)begin raw_fault=1;raw_quarantine=1;end
     if(s_write_valid)begin
@@ -216,6 +238,7 @@ module tri_oracle_committed_qkv_cache_v1 (
     if(rst_n===1'b0)begin
       state<=Idle;read_state<=ReadIdle;fault_q<=0;quarantine_q<=0;done_error<=0;
       tag<=0;generation<=0;last_generation<=0;generation_seen<=0;layer<=0;epoch<=0;tokens<=0;first_slot<=0;
+      frame_first_slot<=0;frame_tokens<=0;weight_bytes<=0;
       activation_base<=0;weight_base<=0;cache_base<=0;cache_bytes<=0;shifts<=0;biases<=0;units<=0;
       producer_sent<=0;store_sent<=0;write_pending<=0;requests<=0;acknowledgments<=0;
       read_address<=0;read_buffer<=0;read_beat<=0;read_failed<=0;read_result_error<=0;
@@ -226,14 +249,18 @@ module tri_oracle_committed_qkv_cache_v1 (
       if(write_fire)begin write_pending<=1;requests<=requests+1'b1;end
       if(write_rsp_fire)begin write_pending<=0;acknowledgments<=acknowledgments+1'b1;end
       case(state)
-        Idle:if(cfg_valid===1'b1 && cfg_ready)begin
+        Idle,Visible:if(state==Visible && retire_valid===1'b1 && retire_ready)state<=Idle;
+        else if(cfg_valid===1'b1 && cfg_ready)begin
           done_error<=0;producer_sent<=0;store_sent<=0;requests<=0;acknowledgments<=0;write_pending<=0;
           if(cfg_bad)begin
             tag<=unknown_config_tag?32'd0:cfg_tag;generation<=unknown_config_generation?32'd0:cfg_generation;
             done_error<=1;fault_q<=1;state<=Finish;
           end else begin
+            if(state==Idle)begin frame_first_slot<=cfg_slot;frame_tokens<=11'(cfg_tokens);end
+            else frame_tokens<=frame_tokens+11'(cfg_tokens);
             tag<=cfg_tag;generation<=cfg_generation;layer<=cfg_layer;epoch<=cfg_epoch;tokens<=cfg_tokens;first_slot<=cfg_slot;
             activation_base<=cfg_activation_base;weight_base<=cfg_weight_base;cache_base<=cfg_cache_base;cache_bytes<=cfg_cache_bytes;
+            weight_bytes<=cfg_weight_bytes;
             shifts<=cfg_shifts;biases<=cfg_shift_biases;units<=cfg_head_units;last_generation<=cfg_generation;generation_seen<=1;state<=Launch;
           end
         end
@@ -249,7 +276,6 @@ module tri_oracle_committed_qkv_cache_v1 (
           state<=Finish;
         end
         Finish:if(done_ready===1'b1)state<=done_error ? Stopped:Visible;
-        Visible:if(retire_valid===1'b1 && retire_ready)state<=Idle;
         default:begin end
       endcase
       case(read_state)
@@ -257,7 +283,7 @@ module tri_oracle_committed_qkv_cache_v1 (
           read_buffer<=0;read_beat<=0;read_failed<=0;
           if(unknown_read ||
             read_generation!==generation || read_layer!==layer || read_epoch!==epoch || read_head>=40 ||
-            {1'b0,read_slot}<{1'b0,first_slot} || {1'b0,read_slot}>={1'b0,first_slot}+11'(tokens))begin
+            {1'b0,read_slot}<visible_first_slot || {1'b0,read_slot}>=visible_slot_end)begin
             read_result_tag<=unknown_read_tag?32'd0:read_tag;read_result_generation<=generation;
             read_result_layer<=layer;read_result_epoch<=epoch;read_result_head<=0;read_result_slot<=0;read_result_unit<=0;
             read_result_error<=1;fault_q<=1;read_state<=ReadReply;
