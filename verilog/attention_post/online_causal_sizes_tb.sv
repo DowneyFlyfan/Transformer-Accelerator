@@ -30,15 +30,41 @@ module tri_oracle_online_causal_sizes_tb;
     tri_oracle_wac_softmax_types::response_t norm_rsp;
     logic norm_cfg=0, norm_out_ready=0;
     logic signed [15:0] offered_score;
+    localparam logic [31:0] TAG=32'h1900ca51,GEN=32'h00001901;
+    localparam logic [15:0] EPOCH=16'h1219;
+    logic position_cfg=0, position_cfg_ready, capture_map=0, position_map_ready;
+    logic position_frame_valid, position_map_error, position_req=0, position_req_ready;
+    logic position_rsp, position_rsp_ready=0, position_error;
+    logic [31:0] requested_generation=GEN, position_tag, position_generation;
+    logic [15:0] requested_rank=0, position_epoch, position_rank;
+    logic [4:0] position_layer;
+    logic [10:0] position_result, resolved_position=0;
+    integer accepted_position_maps=0, resolved_positions=0;
+
+    tri_oracle_retained_position_map positions_from_merge (
+        .clk,.rst_n,.cfg_valid(position_cfg),.cfg_ready(position_cfg_ready),
+        .cfg_tag(TAG),.cfg_generation(GEN),.cfg_layer(5'd19),.cfg_epoch(EPOCH),
+        .cfg_frame_tokens(11'd281),.cfg_image_start(10'd5),
+        .map_valid(capture_map && merge_rsp.map_valid && count_rsp.map_ready),.map_ready(position_map_ready),
+        .map_index(merge_rsp.map_index),.map_origin(merge_rsp.map_origin),.map_last(merge_rsp.map_last),
+        .frame_valid(position_frame_valid),.map_error(position_map_error),
+        .req_valid(position_req),.req_ready(position_req_ready),.req_tag(TAG),.req_generation(requested_generation),
+        .req_layer(5'd19),.req_epoch(EPOCH),.req_rank(requested_rank),
+        .rsp_valid(position_rsp),.rsp_ready(position_rsp_ready),.rsp_error(position_error),
+        .rsp_tag(position_tag),.rsp_generation(position_generation),.rsp_layer(position_layer),.rsp_epoch(position_epoch),
+        .rsp_rank(position_rank),.rsp_position(position_result)
+    );
 
     always_comb begin
         merge_req='0;
         merge_req.cfg_valid=configure_merge; merge_req.cfg_new_image=(layer==0);
         merge_req.threshold=12'd1536; merge_req.sign_valid=offer_sign;
-        merge_req.map_ready=count_rsp.map_ready; merge_req.done_ready=accept_merge_done;
+        merge_req.map_ready=count_rsp.map_ready && (!capture_map || position_map_ready);
+        merge_req.done_ready=accept_merge_done;
         count_req='0;
         count_req.frame_valid=start_frame;
-        count_req.map_valid=merge_rsp.map_valid; count_req.map_origin=merge_rsp.map_origin;
+        count_req.map_valid=merge_rsp.map_valid && (!capture_map || position_map_ready);
+        count_req.map_origin=merge_rsp.map_origin;
         count_req.map_last=merge_rsp.map_last; count_req.query_valid=native_query_valid;
         count_req.query_position=native_query_position; count_req.out_ready=native_size_ready;
     end
@@ -58,7 +84,7 @@ module tri_oracle_online_causal_sizes_tb;
         .strip_rst_n(rst_n),.strip_request('0),.strip_response(),.head_request('0),.head_response()
     );
     tri_oracle_grouped_token_sizes lookup (
-        .clk,.rst_n,.prepare_valid,.prepare_ready,.first_position(position[rank]),.image_start(10'd5),
+        .clk,.rst_n,.prepare_valid,.prepare_ready,.first_position(resolved_position),.image_start(10'd5),
         .first_visible(10'(rank+1)),.second_visible('0),.active_rows(4'b0001),.streaming_rows('0),
         .done,.error,.done_ready,.native_query_valid,.native_query_ready(count_rsp.query_ready),
         .native_query_position,.native_size_valid(count_rsp.out_valid),.native_size_ready,
@@ -81,8 +107,6 @@ module tri_oracle_online_causal_sizes_tb;
     logic [15:0] held_read_epoch,held_size_epoch;
     logic [5:0] held_read_head;
     logic [511:0] held_key_word;
-    localparam logic [31:0] TAG=32'h1900ca51,GEN=32'h00001901;
-    localparam logic [15:0] EPOCH=16'h1219;
     tri_oracle_broker_qkv_reader reader (
         .clk,.rst_n,.cancel(1'b0),.busy(),.binding_valid(exercising_reader),.binding_tag(TAG),
         .binding_generation(GEN),.binding_layer(5'd19),.binding_epoch(EPOCH),
@@ -122,6 +146,7 @@ module tri_oracle_online_causal_sizes_tb;
                   merge_rsp.map_origin===origin_gold[maps] && merge_rsp.map_last===(maps%576==575),
                   "actual accepted merger map differs");
             maps<=maps+1;
+            if (capture_map) accepted_position_maps<=accepted_position_maps+1;
         end
         if (read_valid && !read_result_valid) begin
             check(read_slot<=rank && read_head===6'd32 && read_tag===TAG && read_generation===GEN &&
@@ -164,6 +189,23 @@ module tri_oracle_online_causal_sizes_tb;
         accept_merge_done=1; @(negedge clk); accept_merge_done=0;
     endtask
 
+    task automatic resolve_rank(input integer wanted,input logic [31:0] gen_id,input logic expect_error);
+        @(negedge clk); requested_rank=16'(wanted); requested_generation=gen_id; position_req=1;
+        do @(posedge clk); while(!position_req_ready);
+        @(negedge clk); position_req=0;
+        while(!position_rsp) @(negedge clk);
+        repeat(2) begin
+            check(position_rsp && position_error===expect_error &&
+                  {position_tag,position_generation,position_layer,position_epoch,position_rank}===
+                  {TAG,gen_id,5'd19,EPOCH,16'(wanted)},"held position response metadata");
+            if(!expect_error) check(position_result===position[wanted],"hardware original position differs");
+            else check(position_result===0,"rejected position response carried data");
+            @(negedge clk);
+        end
+        if(!expect_error) begin resolved_position=position_result; resolved_positions++; end
+        position_rsp_ready=1; @(negedge clk); position_rsp_ready=0;
+    endtask
+
     task automatic check_normalizer(input integer offset);
         exercising_reader=1; norm_cfg=1;
         do @(posedge clk); while(!norm_rsp.cfg_ready);
@@ -197,9 +239,21 @@ module tri_oracle_online_causal_sizes_tb;
         $readmemh({causal_dir,"/positions.hex"},position); $readmemh({causal_dir,"/lookup_gold.hex"},size_gold);
         $readmemh({causal_dir,"/softmax_gold.hex"},score_probability);
         repeat(4) @(negedge clk); rst_n=1;
-        for(layer=0;layer<20;layer++) run_merge();
+        for(layer=0;layer<20;layer++) begin
+            if(layer==19) begin
+                @(negedge clk); position_cfg=1;
+                do @(posedge clk); while(!position_cfg_ready);
+                @(negedge clk); position_cfg=0; capture_map=1;
+            end
+            run_merge();
+        end
+        capture_map=0;
         check(signs==5283 && maps==11520,"missing trained source signs or checked origins");
+        check(accepted_position_maps==576 && position_frame_valid && !position_map_error,"position map did not commit");
+        resolve_rank(150,GEN+1,1);
+        resolve_rank(281,GEN,1);
         for(rank=0;rank<281;rank++) begin
+            resolve_rank(rank,GEN,0);
             @(negedge clk); prepare_valid=1;
             do @(posedge clk); while(!prepare_ready);
             @(negedge clk); prepare_valid=0;
@@ -217,9 +271,11 @@ module tri_oracle_online_causal_sizes_tb;
         end
         check(checked_sizes==39621 && nonunit==16738 && taken_sizes==432 && probabilities==432,
               "missing actual lookup or normalized consumption");
+        check(resolved_positions==281,"missing hardware-derived original positions");
+        $display("RETAINED_POSITIONS_PASS maps=%0d positions=%0d rejected=2",accepted_position_maps,resolved_positions);
         $display("ONLINE_CAUSAL_SIZE_PASS layers=20 signs=%0d maps=%0d queries=281 lookups=%0d nonunit=%0d key_size_handshakes=%0d probabilities=%0d",signs,maps,checked_sizes,nonunit,taken_sizes,probabilities);
         $finish;
     end
-    initial begin repeat(500000) @(posedge clk); $fatal(1,"ONLINE_CAUSAL_SIZE_WATCHDOG"); end
+    initial begin repeat(750000) @(posedge clk); $fatal(1,"ONLINE_CAUSAL_SIZE_WATCHDOG"); end
 endmodule
 `default_nettype wire
