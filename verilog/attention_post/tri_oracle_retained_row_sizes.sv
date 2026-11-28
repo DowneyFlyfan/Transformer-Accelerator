@@ -70,11 +70,15 @@ module tri_oracle_retained_row_sizes (
         // synthesis translate_on
     end
     tri_oracle_retained_position_map positions (
+        .clk(clk),.rst_n(rst_n),.cfg_tag(cfg_tag),.cfg_generation(cfg_generation),
+        .cfg_layer(cfg_layer),.cfg_epoch(cfg_epoch),.cfg_frame_tokens(cfg_frame_tokens),
+        .cfg_image_start(cfg_image_start),.map_valid(map_valid),.map_ready(map_ready),
+        .map_index(map_index),.map_origin(map_origin),.map_last(map_last),.frame_valid(frame_valid),.map_error(map_error),
         .cfg_valid(cfg_valid && state==Idle),.cfg_ready(position_cfg_ready),
         .req_valid(prepare_valid && prepare_ready),.req_ready(position_req_ready),
         .req_tag(prepare_tag),.req_generation(prepare_generation),.req_layer(prepare_layer),.req_epoch(prepare_epoch),
         .req_rank(prepare_query),.rsp_valid(position_valid),.rsp_ready(state==Resolve),.rsp_error(position_error),
-        .rsp_tag(),.rsp_generation(),.rsp_layer(),.rsp_epoch(),.rsp_rank(),.rsp_position(position),.*
+        .rsp_tag(),.rsp_generation(),.rsp_layer(),.rsp_epoch(),.rsp_rank(),.rsp_position(position)
     );
     // Entries from an earlier query are unreachable. A new row publishes only
     // after the expected number of positive counts and their prefix sum match.

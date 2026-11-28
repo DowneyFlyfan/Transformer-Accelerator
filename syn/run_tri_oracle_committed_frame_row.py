@@ -57,7 +57,7 @@ def verify_rows(work, comparisons, reference, first, stop, log):
                       payload_sha256=file_hash(trace))
 
 
-def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None, online_merge=None):
+def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None, online_merge=None, mapped_sizes=None):
     work, frame, row = (p.resolve() for p in (work, frame, row))
     _, frame_files = inputs(frame, 'fixture.json', FRAME_SHA, 'files', ('expected.hex','constants.hex','bias.hex'))
     reference, row_files = inputs(row, 'reference.json', ROW_SHA, 'artifact_sha256',
@@ -74,6 +74,8 @@ def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None
         lines.append(f'`include "verilog/attention_post/{name}.sv"')
     args=[f'+FRAME={frame}',f'+ROW={row}',f'+CAUSAL={causal}',f'+FAULT={fault}']
     metadata=dict(frame_files=frame_files,row_files=row_files,causal_files=causal_files,size_fault_mode=fault,frame_manifest=FRAME_SHA,row_manifest=ROW_SHA)
+    if mapped_sizes is not None and online_merge is None:
+        raise ValueError('A mapped size service requires live merge traffic')
     if online_merge is not None:
         if comparisons is None or fault:
             raise ValueError('The live merge test requires a healthy trained comparison interval')
@@ -87,9 +89,14 @@ def run(work, frame, row, causal, fault, comparisons=None, first=None, stop=None
             raise ValueError('Changed trained merge stimulus or reference map')
         source_dir = Path(__file__).resolve().parents[1] / 'verilog/attention_post'
         metadata.update(online_merge_files=merge_files, online_driver_sha256=file_hash(source_dir/'committed_frame_online_sizes.svh'))
-        lines[:0] = ['`define TRI_ORACLE_COMMITTED_LIVE_SIZES',
-                     '`include "verilog/attention_post/tri_oracle_retained_position_map.sv"',
-                     '`include "verilog/attention_post/tri_oracle_retained_row_sizes.sv"']
+        lines.insert(0, '`define TRI_ORACLE_COMMITTED_LIVE_SIZES')
+        if mapped_sizes is None:
+            lines[-1:-1] = ['`include "verilog/attention_post/tri_oracle_retained_position_map.sv"',
+                            '`include "verilog/attention_post/tri_oracle_retained_row_sizes.sv"']
+        else:
+            mapped = mapped_sizes.resolve(strict=True).relative_to(Path(__file__).resolve().parents[1])
+            lines[-1:-1] = ['`include ".cache/physical/library/tcbn28hpcplusbwp12t40p140.v"',
+                            f'`include "{mapped.as_posix()}"']
         args.append(f'+MERGE_SOURCE={online_merge}')
     if comparisons is not None:
         if fault or first is None or stop is None or not 0<=first<stop<=281:
@@ -145,5 +152,6 @@ if __name__=='__main__':
     parser.add_argument('--first',type=int)
     parser.add_argument('--stop',type=int)
     parser.add_argument('--online-merge',type=Path,help='Drive the physical merge and size banks from the trained sign fixture')
+    parser.add_argument('--mapped-sizes',type=Path,help='Use the exported TSMC size-service netlist in this live path')
     args=parser.parse_args()
-    raise SystemExit(0 if run(args.work,args.frame,args.row,args.causal,args.fault,args.comparisons,args.first,args.stop,args.online_merge) else 1)
+    raise SystemExit(0 if run(args.work,args.frame,args.row,args.causal,args.fault,args.comparisons,args.first,args.stop,args.online_merge,args.mapped_sizes) else 1)

@@ -95,6 +95,12 @@ module retained_row_size_boundaries_tb;
         $display("ROW_SIZE_BOUNDARIES_PASS healthy=3 rejected=5 lookups=7 roots=576 max_key=1023");
         $finish;
     end
-    initial begin repeat(14000) @(posedge clk); $fatal(1,"SIZE_BOUNDARY_WATCHDOG"); end
+    initial begin
+        repeat(14000) @(posedge clk);
+        $fatal(1,"SIZE_BOUNDARY_WATCHDOG good=%0d bad=%0d map=%0d frame=%b map_error=%b cfg=%b/%b prepare=%b/%b rank=%0d prepared=%b/%b pos=%0d walk=%b/%b count=%b/%b last=%b lookup=%b/%b response=%b/%b release=%b/%b",
+               good,bad,map_index,frame_valid,map_error,cfg_valid,cfg_ready,prepare_valid,prepare_ready,prepare_query,
+               prepared,prepared_error,prepared_position,native_query_valid,native_query_ready,native_size_valid,
+               native_size_ready,native_size_last,size_req_valid,size_req_ready,size_rsp_valid,size_rsp_ready,release_valid,release_ready);
+    end
 endmodule
 `default_nettype wire
