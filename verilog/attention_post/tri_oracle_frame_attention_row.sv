@@ -111,7 +111,36 @@ module tri_oracle_frame_attention_row (
     );
     assign fabric_request.rst_n=rst_n;
     tri_oracle_broker_context_spool broker (
+        .clk(clk), .rst_n(rst_n), .cancel(cancel),
+        .cfg_valid(cfg_valid), .cfg_ready(cfg_ready), .cfg_error(cfg_error),
+        .cfg_streaming(cfg_streaming), .cfg_score_shifts(cfg_score_shifts),
+        .cfg_value_exponents(cfg_value_exponents), .cfg_query(cfg_query),
+        .cfg_epoch(cfg_epoch), .cfg_tag(cfg_tag),
+        .cfg_spool_base(cfg_spool_base), .cfg_code_base(cfg_code_base),
+        .cfg_weight_units(cfg_weight_units), .cfg_output_units(cfg_output_units),
         .cfg_heads(32'hffffffff),.cfg_total_keys(frame_tokens),.cfg_visible_keys(visible),.busy(broker_busy),
+        .tensor_req_valid(tensor_req_valid), .tensor_req_ready(tensor_req_ready),
+        .tensor_req_kind(tensor_req_kind), .tensor_req_head(tensor_req_head),
+        .tensor_req_key(tensor_req_key), .tensor_req_query(tensor_req_query),
+        .tensor_req_epoch(tensor_req_epoch), .tensor_req_tag(tensor_req_tag),
+        .tensor_rsp_valid(tensor_rsp_valid), .tensor_rsp_ready(tensor_rsp_ready),
+        .tensor_rsp_error(tensor_rsp_error), .tensor_rsp_kind(tensor_rsp_kind),
+        .tensor_rsp_head(tensor_rsp_head), .tensor_rsp_key(tensor_rsp_key),
+        .tensor_rsp_size(tensor_rsp_size), .tensor_rsp_query(tensor_rsp_query),
+        .tensor_rsp_epoch(tensor_rsp_epoch), .tensor_rsp_tag(tensor_rsp_tag),
+        .tensor_rsp_value_exponent(tensor_rsp_value_exponent), .tensor_rsp_data(tensor_rsp_data),
+        .all_contexts_collected(all_contexts_collected), .done_valid(done_valid),
+        .done_ready(done_ready), .done_error(done_error), .reset_required(reset_required),
+        .error_code(error_code), .done_tag(done_tag), .done_query(done_query),
+        .done_epoch(done_epoch), .done_unit(done_unit),
+        .wr_req_valid(wr_req_valid), .wr_req_ready(wr_req_ready), .wr_address(wr_address),
+        .wr_length(wr_length), .wr_data_valid(wr_data_valid), .wr_data_ready(wr_data_ready),
+        .wr_data(wr_data), .wr_last(wr_last), .wr_rsp_ready(wr_rsp_ready),
+        .wr_rsp_valid(wr_rsp_valid), .wr_error(wr_error),
+        .rd_req_valid(rd_req_valid), .rd_req_ready(rd_req_ready), .rd_address(rd_address),
+        .rd_length(rd_length), .rd_rsp_valid(rd_rsp_valid), .rd_rsp_ready(rd_rsp_ready),
+        .rd_data(rd_data), .rd_last(rd_last), .rd_error(rd_error),
+        .softmax_request(softmax_request), .softmax_response(softmax_response),
         .fabric_load_valid(fabric_request.load_valid),.fabric_load_error(fabric_response.load_error),
         .fabric_load_core(fabric_request.load_core),.fabric_load_kind(fabric_request.load_kind),
         .fabric_load_addr(fabric_request.load_addr),.fabric_load_data(fabric_request.load_data),
@@ -122,7 +151,7 @@ module tri_oracle_frame_attention_row (
         .fabric_cmd_output(fabric_request.cmd_output),.fabric_cmd_accumulate(fabric_request.cmd_accumulate),
         .fabric_cmd_reduce(fabric_request.cmd_reduce),.fabric_core_select(fabric_request.core_select),
         .fabric_out_valid(fabric_response.out_valid),.fabric_out_ready(fabric_request.out_ready),
-        .fabric_out_slot(fabric_response.out_output),.fabric_out_data(fabric_response.out_data),.*
+        .fabric_out_slot(fabric_response.out_output),.fabric_out_data(fabric_response.out_data)
     );
 endmodule
 `default_nettype wire
