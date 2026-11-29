@@ -113,6 +113,7 @@ module retained_frame_attention_e2e_tb;
     int cycles=0,headers=0,operand_beats=0,commands=0,jobs=0,terminals=0,raw_values=0;
     int writes=0,acks=0,cache_reads=0,cache_beats=0,cache_results=0,size_reads=0;
     int first_header,first_beat,first_command,first_job,first_write,tensor_token;
+    int rows_checked=0, requested_rows=1, frame_cache_reads=0, frame_size_reads=0;
     int rows_started=0,probabilities=0,probability_lasts=0,retire_acks=0;
     int trace_fd,code_fd,write_index,cache_beat,operand_left=0;
     logic [63:0] activation[SLOTS*256],weights[655360];
@@ -247,7 +248,7 @@ module retained_frame_attention_e2e_tb;
         end
         if(row_valid && row_ready)begin
             check(frame_ready && !projection_owned && committed_tokens===11'(total_tokens) &&
-                  committed_first_slot===0 && acks==40*total_tokens && !row_cfg_error && rows_started==0,
+                  committed_first_slot===0 && acks==40*total_tokens && !row_cfg_error && rows_started==rows_checked,
                   "only complete ACK-backed frame admits a row");
             rows_started<=rows_started+1;
         end
@@ -310,7 +311,7 @@ module retained_frame_attention_e2e_tb;
         end
         if(dut.row.tensor_req_valid && dut.row.tensor_req_ready)begin
             head=int'(dut.row.tensor_req_head);slot=int'(dut.row.tensor_req_key);
-            check(rows_started==1 && frame_ready && !projection_owned && dut.row.tensor_req_tag===TAG &&
+            check(rows_started==rows_checked+1 && frame_ready && !projection_owned && dut.row.tensor_req_tag===TAG &&
                 dut.row.tensor_req_query===16'(active_rank) && dut.row.tensor_req_epoch===EPOCH,"broker request frame");
             if(dut.row.tensor_req_kind==0)begin
                 check(slot==0,"query sentinel");queries[head]<=queries[head]+1;
@@ -410,6 +411,40 @@ module retained_frame_attention_e2e_tb;
             output_words==256 && row_done_unit===row_config[5][9:0],"all causal reads/probabilities/output extent and unit");
         for(int b=0;b<2048;b++)$fwrite(code_fd,"%c",scratch_memory[int'(CODES>>3)+b/8][8*(b%8)+:8]);
     endtask
+    task automatic finish_row;
+        do @(negedge clk);while(rows_started==rows_checked);row_valid=0;
+        wait(row_done_valid===1'b1);@(negedge clk);
+        $display("RETAINED_FRAME_TERMINAL error=%b tag=%08h query=%0d epoch=%04h all_now=%b all_seen=%b contexts=%0d heads=%08h reset=%b operand_left=%0d memory_rsp=%b writing=%b reading=%b write_reply=%b error_code=%02h row_state=%0d broker_state=%0d spool_state=%0d cache_reads=%0d sizes=%0d probabilities=%0d output_words=%0d",
+            row_done_error,row_done_tag,row_done_query,row_done_epoch,all_contexts_collected,saw_all_contexts,
+            accepted_contexts,context_heads_seen,reset_required,operand_left,memory_rsp_valid,writing,reading,write_reply,
+            error_code,dut.row.broker.state,dut.row.broker.broker.state,dut.row.broker.spool.state,cache_reads,size_reads,probabilities,output_words);
+        check(!row_done_error && row_done_tag===TAG && row_done_query===16'(active_rank) && row_done_epoch===EPOCH &&
+            saw_all_contexts && accepted_contexts==32 && context_heads_seen==='1 && !reset_required && operand_left==0 && !memory_rsp_valid && !writing &&
+            !reading && !write_reply,"healthy drained actual attention terminal");
+        check_row();repeat(4)begin @(negedge clk);check(row_done_valid && !row_done_error && frame_ready,"row Done held");end
+        row_done_ready=1;@(negedge clk);row_done_ready=0;
+    endtask
+
+`ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
+    task automatic begin_row_checks;
+        // Clear only the testbench observations. Keep the design, committed cache,
+        // merge map and size banks live until the entire frame retires.
+        queries = '{default:0};
+        foreach(seen_keys[h,k]) begin
+            seen_keys[h][k]=0;
+            seen_values[h][k]=0;
+        end
+        scratch_written = '{default:0};
+        cache_reads=0; cache_beats=0; cache_results=0; size_reads=0;
+        probabilities=0; probability_lasts=0; output_words=0; nonunit_sizes=0;
+        saw_all_contexts=0; context_heads_seen=0; accepted_contexts=0;
+        for(int h=0;h<32;h++)begin
+            raw_gold[h]=all_row_raw[active_rank*32+h];
+            for(int lane=0;lane<64;lane++)code_gold[h*64+lane]=all_row_codes[active_rank*32+h][lane*8+:8];
+        end
+        row_config[5][9:0]=all_row_units[active_rank];
+    endtask
+`endif
     initial begin
         clk=0;rst_n=0;cancel=0;cfg_valid=0;angle_valid=0;batch_done_ready=0;row_valid=0;row_done_ready=0;retire_request=0;
         cache_write_rsp_valid=0;memory_rsp_valid=0;
@@ -444,11 +479,7 @@ module retained_frame_attention_e2e_tb;
         $readmemh({row_dir,"/cfg.hex"},row_config);$readmemh({row_dir,"/trained32_gold.hex"},raw_gold);
         $readmemh({row_dir,"/codes.hex"},code_gold);
 `ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
-        for(int h=0;h<32;h++)begin
-            raw_gold[h]=all_row_raw[active_rank*32+h];
-            for(int lane=0;lane<64;lane++)code_gold[h*64+lane]=all_row_codes[active_rank*32+h][lane*8+:8];
-        end
-        row_config[5][9:0]=all_row_units[active_rank];
+        if ($test$plusargs("ALL_QUERIES")) requested_rows=total_tokens;
 `else
         if(total_tokens==281)$readmemh({row_dir,"/sizes.hex"},sizes);
         else for(int k=0;k<SLOTS;k++)sizes[k]=1;
@@ -488,31 +519,32 @@ module retained_frame_attention_e2e_tb;
 `ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
         do @(negedge clk);while(frame_ready!==1'b1);
         build_live_sizes();
-        prepare_live_row();
-        query_position=int'(live_position);
-        @(negedge clk);row_valid=1;
 `endif
-        do @(negedge clk);while(rows_started==0);row_valid=0;
-        wait(row_done_valid===1'b1);@(negedge clk);
-        $display("RETAINED_FRAME_TERMINAL error=%b tag=%08h query=%0d epoch=%04h all_now=%b all_seen=%b contexts=%0d heads=%08h reset=%b operand_left=%0d memory_rsp=%b writing=%b reading=%b write_reply=%b error_code=%02h row_state=%0d broker_state=%0d spool_state=%0d cache_reads=%0d sizes=%0d probabilities=%0d output_words=%0d",
-            row_done_error,row_done_tag,row_done_query,row_done_epoch,all_contexts_collected,saw_all_contexts,
-            accepted_contexts,context_heads_seen,reset_required,operand_left,memory_rsp_valid,writing,reading,write_reply,
-            error_code,dut.row.broker.state,dut.row.broker.broker.state,dut.row.broker.spool.state,cache_reads,size_reads,probabilities,output_words);
-        check(!row_done_error && row_done_tag===TAG && row_done_query===16'(active_rank) && row_done_epoch===EPOCH &&
-            saw_all_contexts && accepted_contexts==32 && context_heads_seen==='1 && !reset_required && operand_left==0 && !memory_rsp_valid && !writing &&
-            !reading && !write_reply,"healthy drained actual attention terminal");
-        check_row();repeat(4)begin @(negedge clk);check(row_done_valid && !row_done_error && frame_ready,"row Done held");end
-        row_done_ready=1;@(negedge clk);row_done_ready=0;
+        repeat(requested_rows) begin
 `ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
-        release_live_row();
+            if(requested_rows>1) active_rank=rows_checked;
+            begin_row_checks();
+            prepare_live_row();
+            query_position=int'(live_position);
+            @(negedge clk);row_valid=1;
 `endif
+            finish_row();
+            $fflush(code_fd);
+            frame_cache_reads+=cache_reads;
+            frame_size_reads+=size_reads;
+`ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
+            release_live_row();
+`endif
+            rows_checked++;
+        end
         do @(negedge clk);while(retire_request_ready!==1'b1);retire_request=1;
         do @(posedge clk);while(retire_request_ready!==1'b1);@(negedge clk);retire_request=0;
         do @(negedge clk);while(projection_owned!==1'b1 || committed_valid!==1'b0);
-        check(retire_acks==1 && !frame_ready && !reset_required && rows_started==1,"one real retirement and clean owner return");
+        check(retire_acks==1 && !frame_ready && !reset_required && rows_started==requested_rows && rows_checked==requested_rows,"one real retirement and clean owner return");
         $fclose(trace_fd);$fclose(code_fd);
-        $display("RETAINED_FRAME_E2E_PASS tokens=%0d batch=%0d query=%0d raw_dots=%0d cache_acks=%0d cache_reads=%0d sizes=%0d contexts=2048 codes=2048 cycles=%0d",
-            total_tokens,batch_limit,active_rank,raw_values,acks,cache_reads,size_reads,cycles);$finish;
+        $display("RETAINED_FRAME_E2E_PASS tokens=%0d batch=%0d query=%0d raw_dots=%0d cache_acks=%0d cache_reads=%0d sizes=%0d contexts=%0d codes=%0d cycles=%0d",
+            total_tokens,batch_limit,active_rank,raw_values,acks,frame_cache_reads,frame_size_reads,
+            2048*rows_checked,2048*rows_checked,cycles);$finish;
     end
 endmodule
 `default_nettype wire

@@ -34,12 +34,12 @@ def online_inputs(merge,causal,comparisons,query):
         if file_hash(comparisons/name)!=record['artifact_sha256'][name]:raise ValueError('Changed query reference '+name)
     selected=record['rows_detail'][query]
     if (selected['original_position'],selected['pairs'],selected['nonunit_sizes'],selected['cache_reads'])!=(379,3005,1293,6107):raise ValueError('Changed pinned query150 comparison geometry')
-    return merge,causal,comparisons,selected
+    return merge,causal,comparisons,record
 
 
-def query_codes(comparisons,query):
-    lines=(comparisons/'codes.hex').read_text().splitlines()
-    return b''.join(bytes.fromhex(word)[::-1]for word in lines[32*query:32*(query+1)])
+def reference_heads(comparisons, filename, rows):
+    words = (comparisons / filename).read_text().splitlines()
+    return [word for row in rows for word in words[32*row['rank']:32*(row['rank']+1)]]
 
 
 
@@ -85,17 +85,20 @@ def source_lines(online=False):
     return lines
 
 
-def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None,query=150):
+def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None,query=150,all_queries=False):
     work,frame,row=(p.resolve() for p in (work,frame,row))
     online=online_merge is not None
     if online and (causal is None or comparisons is None):raise ValueError('Online sizes require causal and independent query references')
-    if not online and (causal is not None or comparisons is not None):raise ValueError('Online-only inputs without merge producer')
+    if not online and (causal is not None or comparisons is not None or all_queries):raise ValueError('Online-only inputs without merge producer')
     total,batch,position=(281,16,615) if full or online else (2,1,1)
     active_rank=total-1
-    query_reference=None
+    rows=[]
     if online:
-        online_merge,causal,comparisons,query_reference=online_inputs(online_merge,causal,comparisons,query)
-        active_rank=query;position=query_reference['original_position']
+        online_merge,causal,comparisons,reference=online_inputs(online_merge,causal,comparisons,query)
+        rows = reference['rows_detail'] if all_queries else [reference['rows_detail'][query]]
+        if all_queries and [row_info['rank'] for row_info in rows] != list(range(total)):
+            raise ValueError('Incomplete all-query reference')
+        active_rank=rows[0]['rank'];position=rows[0]['original_position']
     projection,attention=selected_inputs(frame,row,total)
     batches=planned_batches(frame,total,batch)
     trace=work/'accepted_headers.bin';codes=work/'actual_codes.bin'
@@ -104,6 +107,9 @@ def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None
     metadata=dict(frame_manifest_sha256=FRAME_SHA,row_manifest_sha256=ROW_SHA[total],total_tokens=total,batch=batch,
                   original_query_position=position,query_rank=active_rank,planned_batches=batches)
     if online:
+        if all_queries:
+            args.append('+ALL_QUERIES')
+            metadata['query_count'] = len(rows)
         args.extend([f'+MERGE_SOURCE={online_merge}',f'+CAUSAL={causal}',f'+COMPARISONS={comparisons}',f'+QUERY_RANK={active_rank}'])
         metadata.update(online_merge_files=MERGE_FILES,causal_files=CAUSAL_FILES,all_query_reference_sha256=ALL_ROWS_SHA,
                         online_driver_sha256=file_hash(Path(__file__).resolve().parents[1]/'verilog/attention_post/retained_frame_attention_online_sizes.svh'))
@@ -111,16 +117,24 @@ def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None
     log=(work/'xrun.log').read_text() if (work/'xrun.log').exists() else ''
     warnings=sorted(set(re.findall(r'\*W,(\w+)',log)))
     observed=re.findall(r'^RETAINED_FRAME_BATCH first=(\d+) tokens=(\d+) headers=(\d+) beats=(\d+) commands=(\d+) raw=(\d+) acks=(\d+)$',log,re.M)
-    match=re.findall(r'^RETAINED_FRAME_E2E_PASS tokens=(\d+) batch=(\d+) query=(\d+) raw_dots=(\d+) cache_acks=(\d+) cache_reads=(\d+) sizes=(\d+) contexts=2048 codes=2048 cycles=(\d+)$',log,re.M)
+    match=re.findall(r'^RETAINED_FRAME_E2E_PASS tokens=(\d+) batch=(\d+) query=(\d+) raw_dots=(\d+) cache_acks=(\d+) cache_reads=(\d+) sizes=(\d+) contexts=(\d+) codes=(\d+) cycles=(\d+)$',log,re.M)
     mask=int((row/'cfg.hex').read_text().splitlines()[0],16)&0xffffffff
-    visible=active_rank+1
-    pairs=sum(64 if mask>>h&1 and visible>64 else visible for h in range(32))
-    q_reads=sum(((64 if mask>>h&1 and visible>64 else visible)+31)//32 for h in range(32))
-    expected=(total,batch,active_rank,total*2560,total*40,q_reads+2*pairs,pairs)
-    if online and (pairs!=query_reference['pairs'] or q_reads+2*pairs!=query_reference['cache_reads']):raise ValueError('Independent query geometry disagrees')
+    ranks = [item['rank'] for item in rows] if online else [active_rank]
+    pairs = 0
+    cache_reads = 0
+    for index,rank in enumerate(ranks):
+        counts = [min(64, rank+1) if mask>>h&1 else rank+1 for h in range(32)]
+        row_pairs = sum(counts)
+        row_reads = 2*row_pairs + sum((count+31)//32 for count in counts)
+        if online and (row_pairs,row_reads) != (rows[index]['pairs'],rows[index]['cache_reads']):
+            raise ValueError(f'Independent query geometry disagrees at rank {rank}')
+        pairs += row_pairs
+        cache_reads += row_reads
+    lanes = 2048*len(ranks)
+    expected=(total,batch,ranks[-1],total*2560,total*40,cache_reads,pairs,lanes,lanes)
     metrics=tuple(map(int,match[0])) if len(match)==1 else ()
     errors=[]
-    if native['exit'] or metrics[:7]!=expected or len(observed)!=len(batches) or re.search(r'^\w+: \*[EF],',log,re.M):
+    if native['exit'] or metrics[:-1]!=expected or len(observed)!=len(batches) or re.search(r'^\w+: \*[EF],',log,re.M):
         errors.append('Native exit, exact terminal or batch coverage differs')
     if set(warnings)-{'NODNTW'}:errors.append('Unexpected warning code')
     checks=[]
@@ -137,22 +151,27 @@ def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None
                 checks.append(dict(first=first,tokens=tokens,headers=headers,beats=beats,commands=commands,header_sha256=digest))
             if f.read(1):errors.append('Extra operand header bytes')
     else:errors.append('Missing actual operand trace')
-    expected_codes=query_codes(comparisons,active_rank) if online else bytes(int(x,16) for x in (row/'codes.hex').read_text().split())
+    expected_codes=(b''.join(bytes.fromhex(word)[::-1] for word in reference_heads(comparisons,'codes.hex',rows))
+                    if online else bytes(int(x,16) for x in (row/'codes.hex').read_text().split()))
     actual_codes=codes.read_bytes() if codes.exists() else b''
-    if len(expected_codes)!=2048 or actual_codes!=expected_codes:errors.append('Actual calibrated output bytes differ')
-    if len(re.findall(r'^RETAINED_CONTEXT head=\d+ ',log,re.M))!=32:errors.append('Missing actual raw context observations')
+    if len(expected_codes)!=lanes or actual_codes!=expected_codes:errors.append('Actual calibrated output bytes differ')
+    heads=re.findall(r'^RETAINED_CONTEXT head=(\d+) unit=-?\d+ raw=([0-9a-fA-F]{512})$',log,re.M)
+    if [int(h) for h,_ in heads] != list(range(32))*len(ranks):errors.append('Missing or out-of-order raw context heads')
     if online:
+        if [word.lower() for _,word in heads] != [word.lower() for word in reference_heads(comparisons,'raw.hex',rows)]:
+            errors.append('Actual raw attention lanes differ')
         live=re.findall(r'^LIVE_SIZE_ROW rank=(\d+) position=(\d+) maps=(\d+) sizes=(\d+) nonunit=(\d+)$',log,re.M)
-        wanted=(active_rank,position,576,pairs,query_reference['nonunit_sizes'])
-        if [tuple(map(int,x))for x in live]!=[wanted]:errors.append('Actual hardware map/position/causal-size coverage differs')
+        wanted=[(r['rank'],r['original_position'],576,r['pairs'],r['nonunit_sizes']) for r in rows]
+        if [tuple(map(int,x))for x in live]!=wanted:errors.append('Actual hardware map/position/causal-size coverage differs')
     result=dict(schema='retained_frame_attention_e2e_result_v1' ,passed=not errors,native=native,errors=errors,
                 warning_codes=warnings,warning_free=not warnings,batches=checks,
-                total_tokens=total,batch=batch,query_rank=active_rank,query_position=position,
+                total_tokens=total,batch=batch,query_rank=None if all_queries else active_rank,
+                query_position=None if all_queries else position,query_count=len(ranks),
                 raw_dots=total*2560 if not errors else None,cache_acks=total*40 if not errors else None,
                 cache_reads=expected[5] if not errors else None,size_reads=pairs if not errors else None,
-                matched_context_lanes=2048 if not errors else None,matched_codes=2048 if not errors else None,
+                matched_context_lanes=lanes if not errors else None,matched_codes=lanes if not errors else None,
                 actual_code_sha256=hashlib.sha256(actual_codes).hexdigest(),
-                scope=('Actual trained projection281 through tensor/cache/owner; same-fabric cumulative merge, position resolver and five physical Size banks feed one true attention/spool row. Captured signs and head mask remain inputs.' if online else 'Actual trained operands through tensor390, rotary/recode, acknowledged append cache, production owner/reader and attention/spool. Head mask, rank-position and causal sizes are supplied inputs.'),
+                scope=(f'One trained projection frame through the shared fabric and cache. Hardware merge, position resolution and five size banks supply {len(ranks)} attention rows. Captured signs and head mask remain inputs.' if online else 'Actual trained operands through tensor390, rotary/recode, acknowledged append cache, production owner/reader and attention/spool. Head mask, rank-position and causal sizes are supplied inputs.'),
                 paper_matching=False,physical_advancement_allowed=False)
     (work/'qualification.json').write_text(json.dumps(result,indent=2)+'\n')
     print(json.dumps(result),flush=True)
@@ -167,4 +186,5 @@ if __name__=='__main__':
     p.add_argument('--causal',type=Path)
     p.add_argument('--comparisons',type=Path)
     p.add_argument('--query',type=int,default=150)
-    a=p.parse_args();raise SystemExit(0 if run(a.work,a.frame,a.row,a.full,a.online_merge,a.causal,a.comparisons,a.query) else 1)
+    p.add_argument('--all-queries',action='store_true',help='Consume every causal row before retiring the computed frame')
+    a=p.parse_args();raise SystemExit(0 if run(a.work,a.frame,a.row,a.full,a.online_merge,a.causal,a.comparisons,a.query,a.all_queries) else 1)
