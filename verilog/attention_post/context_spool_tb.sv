@@ -67,6 +67,43 @@ module tri_oracle_context_spool_tb;
                    current_case, scenario, cycles, message);
     endtask
 
+    task automatic check_allocation(input logic [63:0] spool, codes);
+        logic [64:0] spool_end, codes_end;
+        logic bad;
+        spool_end = {1'b0, spool} + 65'd8447;
+        codes_end = {1'b0, codes} + 65'd2047;
+        bad = spool[5:0] != 0 || codes[5:0] != 0 || spool_end[64] || codes_end[64] ||
+              (spool_end >= {1'b0, codes} && codes_end >= {1'b0, spool});
+        cfg_spool_base = spool;
+        cfg_code_base = codes;
+        #10ns;
+        require(cfg_error === bad, $sformatf("allocation spool=%h codes=%h expected_error=%b",
+                                            spool, codes, bad));
+    endtask
+
+    task automatic check_allocation_boundaries;
+        logic [63:0] boundary;
+        for (int bit_index = 6; bit_index <= 64; bit_index++) begin
+            boundary = 64'd1 << bit_index;
+            // Test adjacent and overlapping ranges across each address carry,
+            // including the wrap at 2^64 when bit_index is 64.
+            check_allocation(boundary - 64'd8448, boundary);
+            check_allocation(boundary - 64'd8384, boundary);
+            check_allocation(boundary, boundary - 64'd2048);
+            check_allocation(boundary, boundary - 64'd1984);
+            check_allocation(boundary, boundary);
+        end
+        check_allocation(64'hffff_ffff_ffff_df00, 0);
+        check_allocation(64'hffff_ffff_ffff_df40, 0);
+        check_allocation(0, 64'hffff_ffff_ffff_f800);
+        check_allocation(0, 64'hffff_ffff_ffff_f840);
+        for (int bit_index = 0; bit_index < 6; bit_index++) begin
+            check_allocation(SPOOL_BASE | (64'd1 << bit_index), CODE_BASE);
+            check_allocation(SPOOL_BASE, CODE_BASE | (64'd1 << bit_index));
+        end
+        $display("CONTEXT_SPOOL_ALLOCATION_BOUNDARIES_PASS");
+    endtask
+
     function automatic logic is_scratch(input logic [63:0] address);
         return address >= SPOOL_BASE && address < SPOOL_BASE + 8448;
     endfunction
@@ -549,6 +586,7 @@ module tri_oracle_context_spool_tb;
         if ($value$plusargs("CASES=%d", case_count)) begin end
         require(case_count > 0 && case_count <= MAX_CASES, "invalid case count");
         $readmemh(vector_path, vectors, 0, case_count*STRIDE-1);
+        check_allocation_boundaries();
         repeat (4) @(negedge clk);
         rst_n = 1;
         selected_count = 0;

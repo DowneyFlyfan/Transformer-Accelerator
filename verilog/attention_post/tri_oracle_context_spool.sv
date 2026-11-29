@@ -69,7 +69,16 @@ module tri_oracle_context_spool (
         return value[31] ? -value : value;
     endfunction
 
-    logic [64:0] spool_last, code_last;
+    // Both allocations start on a 64-byte line. The first fits before the
+    // second iff first_line + length_lines + ~second_line fits in 58 bits.
+    // Combine the three operands without propagating carry before comparison.
+    function automatic logic fits_before(input logic [57:0] first_line, second_line,
+                                         input logic [57:0] length_lines);
+        logic [57:0] partial_sum, carry;
+        partial_sum = first_line ^ ~second_line ^ length_lines;
+        carry = (first_line & ~second_line) | ((first_line | ~second_line) & length_lines);
+        return !carry[57] && partial_sum <= ~{carry[56:0], 1'b0};
+    endfunction
     logic signed [9:0] cfg_min_difference, cfg_max_difference, difference;
     logic cfg_bad;
     logic cfg_unknown, context_unknown, read_unknown;
@@ -87,12 +96,12 @@ module tri_oracle_context_spool (
         // synthesis translate_on
     end
     always_comb begin
-        spool_last = {1'b0, cfg_spool_base} + 65'd8447;
-        code_last = {1'b0, cfg_code_base} + 65'd2047;
         cfg_bad = cfg_unknown ||
                   cfg_spool_base[5:0] != 0 || cfg_code_base[5:0] != 0 ||
-                  spool_last[64] || code_last[64] ||
-                  !(spool_last < {1'b0,cfg_code_base} || code_last < {1'b0,cfg_spool_base});
+                  cfg_spool_base > (64'hffff_ffff_ffff_ffff - 64'd8447) ||
+                  cfg_code_base > (64'hffff_ffff_ffff_ffff - 64'd2047) ||
+                  !(fits_before(cfg_spool_base[63:6], cfg_code_base[63:6], 58'd132) ||
+                    fits_before(cfg_code_base[63:6], cfg_spool_base[63:6], 58'd32));
         cfg_min_difference = 10'sd511;
         cfg_max_difference = 10'sh200;
         for (int i = 0; i < 32; i++) begin
