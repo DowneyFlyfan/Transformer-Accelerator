@@ -157,20 +157,35 @@ module retained_frame_attention_e2e_tb;
     `include "verilog/attention_post/retained_frame_attention_online_sizes.svh"
 `endif
 
+    tri_oracle_fabric_owner_types::request_t physical_drive;
+    tri_oracle_fabric_owner_types::response_t physical_return;
+    logic classifier_reset_n;
+    logic [399:0] physical_head_request;
+    logic [72:0] physical_head_response;
+`ifdef TRI_ORACLE_RETAINED_E2E_PREDICT_MASK
+    `include "verilog/attention_post/retained_frame_head_prediction.svh"
+`else
+    assign physical_drive=fabric_request;
+    assign fabric_response=physical_return;
+    assign physical_head_request='0;
+    assign classifier_reset_n=physical_drive.rst_n;
+    assign row_streaming=row_config[0][31:0];
+`endif
+
     tri_oracle_retained_frame_attention dut (.*);
     tri_oracle_compute_fabric #(
         .AGGREGATOR_SIGN_BANK(1), .AGGREGATOR_MERGE_TABLE(1), .LOCAL_TOKEN_SIZES(1),
         .LOCAL_TOKEN_MERGE(1), .CORE_STRIP_PREDICTOR(1), .CORE_HEAD_PREDICTOR(1)
     ) fabric (
-        .clk, .rst_n(fabric_request.rst_n), .load_valid(fabric_request.load_valid), .load_core(fabric_request.load_core),
-        .load_kind(fabric_request.load_kind), .load_addr(fabric_request.load_addr), .load_data(fabric_request.load_data),
-        .load_row_enable(fabric_request.load_rows), .load_error(fabric_response.load_error),
-        .cmd_valid(fabric_request.cmd_valid), .cmd_ready(fabric_response.cmd_ready), .cmd_clusters(fabric_request.cmd_clusters),
-        .cmd_weight(fabric_request.cmd_weight), .cmd_mask(fabric_request.cmd_mask), .cmd_activation(fabric_request.cmd_activation),
-        .cmd_output(fabric_request.cmd_output), .cmd_accumulate(fabric_request.cmd_accumulate), .cmd_reduce(fabric_request.cmd_reduce),
-        .core_score_select(fabric_request.core_select), .activation_reloaded(fabric_request.activation_reloaded),
-        .out_valid(fabric_response.out_valid), .out_ready(fabric_request.out_ready), .out_output(fabric_response.out_output),
-        .out_data(fabric_response.out_data), .softmax_request(softmax_request), .softmax_response(softmax_response),
+        .clk, .rst_n(physical_drive.rst_n), .load_valid(physical_drive.load_valid), .load_core(physical_drive.load_core),
+        .load_kind(physical_drive.load_kind), .load_addr(physical_drive.load_addr), .load_data(physical_drive.load_data),
+        .load_row_enable(physical_drive.load_rows), .load_error(physical_return.load_error),
+        .cmd_valid(physical_drive.cmd_valid), .cmd_ready(physical_return.cmd_ready), .cmd_clusters(physical_drive.cmd_clusters),
+        .cmd_weight(physical_drive.cmd_weight), .cmd_mask(physical_drive.cmd_mask), .cmd_activation(physical_drive.cmd_activation),
+        .cmd_output(physical_drive.cmd_output), .cmd_accumulate(physical_drive.cmd_accumulate), .cmd_reduce(physical_drive.cmd_reduce),
+        .core_score_select(physical_drive.core_select), .activation_reloaded(physical_drive.activation_reloaded),
+        .out_valid(physical_return.out_valid), .out_ready(physical_drive.out_ready), .out_output(physical_return.out_output),
+        .out_data(physical_return.out_data), .softmax_request(softmax_request), .softmax_response(softmax_response),
 `ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
         .merge_sign_data(live_sign_data), .merge_sign_control('0), .merge_sign_counts(),
         .merge_table_request('0), .merge_table_word(), .token_sizes_request(live_count_request), .token_sizes_response(live_count_response),
@@ -180,8 +195,8 @@ module retained_frame_attention_e2e_tb;
         .merge_table_request('0), .merge_table_word(), .token_sizes_request('0), .token_sizes_response(),
         .merge_request('0), .merge_response(),
 `endif
-        .strip_rst_n(fabric_request.rst_n), .strip_request('0), .strip_response(),
-        .head_request('0), .head_response()
+        .strip_rst_n(classifier_reset_n), .strip_request('0), .strip_response(),
+        .head_request(physical_head_request), .head_response(physical_head_response)
     );
 
     always #5 clk=~clk;
@@ -221,7 +236,7 @@ module retained_frame_attention_e2e_tb;
 `else
     assign row_query_position=11'(query_position);
 `endif
-    assign row_streaming=row_config[0][31:0];assign row_score_shifts=row_config[1][223:0];
+    assign row_score_shifts=row_config[1][223:0];
     assign row_value_exponents=row_config[2][35:0];assign row_weight_units=row_config[3];assign row_output_units=row_config[4];
     assign row_spool_base=SCRATCH;assign row_code_base=CODES;
 `ifndef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
@@ -518,6 +533,9 @@ module retained_frame_attention_e2e_tb;
         end
 `ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
         do @(negedge clk);while(frame_ready!==1'b1);
+`ifdef TRI_ORACLE_RETAINED_E2E_PREDICT_MASK
+        predict_retained_heads();
+`endif
         build_live_sizes();
 `endif
         repeat(requested_rows) begin
@@ -541,6 +559,10 @@ module retained_frame_attention_e2e_tb;
         do @(posedge clk);while(retire_request_ready!==1'b1);@(negedge clk);retire_request=0;
         do @(negedge clk);while(projection_owned!==1'b1 || committed_valid!==1'b0);
         check(retire_acks==1 && !frame_ready && !reset_required && rows_started==requested_rows && rows_checked==requested_rows,"one real retirement and clean owner return");
+`ifdef TRI_ORACLE_RETAINED_E2E_PREDICT_MASK
+        check(pred_row_accepts==requested_rows && !prediction_valid,"all rows consumed live mask before retirement");
+        $display("RETAINED_HEAD_MASK_RETIRED rows=%0d",pred_row_accepts);
+`endif
         $fclose(trace_fd);$fclose(code_fd);
         $display("RETAINED_FRAME_E2E_PASS tokens=%0d batch=%0d query=%0d raw_dots=%0d cache_acks=%0d cache_reads=%0d sizes=%0d contexts=%0d codes=%0d cycles=%0d",
             total_tokens,batch_limit,active_rank,raw_values,acks,frame_cache_reads,frame_size_reads,

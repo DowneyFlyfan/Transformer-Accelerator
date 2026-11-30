@@ -69,7 +69,15 @@ def planned_batches(frame,total,batch):
             for first in range(0,total,batch)]
 
 
-def source_lines(online=False):
+PREDICTOR_FILES = {
+    'alpha.hex': '2ea52e87a1ebcd008fdf5d9d070843d7f54812b1d76ad9d05891389137d51c83',
+    'counts.hex': 'd5b7c545130a85c5a54df35d4e64ff1b35e9cb19d17f8a3c7d0139b3ff38c9ab',
+    'masks.hex': '776cf049c81ed735df5586b334ec9de77bcc80f2fe695893b9a320aabfdf1984',
+    'scores.hex': 'e03c79995fae112e5d5477c08e3ec448cdeb1522f265058ff3017ef02e002895',
+}
+
+
+def source_lines(online=False, predict=False):
     lines=fabric_sources()
     for name in ('tri_oracle_fabric_owner_types.sv','tri_oracle_fabric_owner_mux.sv','tri_oracle_external_tensor390.sv'):
         lines.append(f'`include "verilog/{name}"')
@@ -82,10 +90,14 @@ def source_lines(online=False):
         lines.insert(0,'`define TRI_ORACLE_RETAINED_E2E_LIVE_SIZES')
         lines[-1:-1]=['`include "verilog/attention_post/tri_oracle_retained_position_map.sv"',
                        '`include "verilog/attention_post/tri_oracle_retained_row_sizes.sv"']
+    if predict:
+        lines.insert(0, '`define TRI_ORACLE_RETAINED_E2E_PREDICT_MASK')
+        lines[-1:-1] = ['`include "verilog/tri_oracle_head_mask_commit.sv"',
+                        '`include "verilog/attention_post/tri_oracle_retained_head_prediction.sv"']
     return lines
 
 
-def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None,query=150,all_queries=False):
+def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None,query=150,all_queries=False,predictor=None):
     work,frame,row=(p.resolve() for p in (work,frame,row))
     online=online_merge is not None
     if online and (causal is None or comparisons is None):raise ValueError('Online sizes require causal and independent query references')
@@ -113,7 +125,17 @@ def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None
         args.extend([f'+MERGE_SOURCE={online_merge}',f'+CAUSAL={causal}',f'+COMPARISONS={comparisons}',f'+QUERY_RANK={active_rank}'])
         metadata.update(online_merge_files=MERGE_FILES,causal_files=CAUSAL_FILES,all_query_reference_sha256=ALL_ROWS_SHA,
                         online_driver_sha256=file_hash(Path(__file__).resolve().parents[1]/'verilog/attention_post/retained_frame_attention_online_sizes.svh'))
-    native=run_xcelium(work,TOP,source_lines(online),args,metadata)
+    if predictor is not None:
+        if not online:
+            raise ValueError('Predictor requires a committed full frame and hardware size banks')
+        predictor = predictor.resolve(strict=True)
+        for name, digest in PREDICTOR_FILES.items():
+            if file_hash(predictor/name) != digest:
+                raise ValueError('Changed predictor input or reference '+name)
+        args.append(f'+PREDICTOR={predictor}')
+        metadata.update(predictor_files=PREDICTOR_FILES, predictor_driver_sha256=file_hash(
+            Path(__file__).resolve().parents[1]/'verilog/attention_post/retained_frame_head_prediction.svh'))
+    native=run_xcelium(work,TOP,source_lines(online,predictor is not None),args,metadata)
     log=(work/'xrun.log').read_text() if (work/'xrun.log').exists() else ''
     warnings=sorted(set(re.findall(r'\*W,(\w+)',log)))
     observed=re.findall(r'^RETAINED_FRAME_BATCH first=(\d+) tokens=(\d+) headers=(\d+) beats=(\d+) commands=(\d+) raw=(\d+) acks=(\d+)$',log,re.M)
@@ -137,6 +159,17 @@ def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None
     if native['exit'] or metrics[:-1]!=expected or len(observed)!=len(batches) or re.search(r'^\w+: \*[EF],',log,re.M):
         errors.append('Native exit, exact terminal or batch coverage differs')
     if set(warnings)-{'NODNTW'}:errors.append('Unexpected warning code')
+    prediction = None
+    if predictor is not None:
+        summaries = re.findall(r'^RETAINED_HEAD_MASK heads=(\d+) rows=(\d+) beats=(\d+) values=(\d+) reads=(\d+) mask=([0-9a-fA-F]{8})$', log, re.M)
+        retirements = re.findall(r'^RETAINED_HEAD_MASK_RETIRED rows=(\d+)$', log, re.M)
+        if len(summaries) == 1:
+            heads, packets, beats, values, reads = map(int, summaries[0][:5])
+            prediction = dict(heads=heads, packets=packets, beats=beats, valid_scores=values,
+                              cache_read_requests=reads, mask=summaries[0][5])
+        if (prediction is None or (heads, packets, beats, values) != (32, 5920, 71040, 473760)
+                or reads <= 0 or int(prediction['mask'],16) != mask or retirements != [str(len(ranks))]):
+            errors.append('Committed-cache head calculation or mask consumption differs')
     checks=[]
     if trace.exists():
         with trace.open('rb') as f:
@@ -173,6 +206,11 @@ def run(work,frame,row,full=False,online_merge=None,causal=None,comparisons=None
                 actual_code_sha256=hashlib.sha256(actual_codes).hexdigest(),
                 scope=(f'One trained projection frame through the shared fabric and cache. Hardware merge, position resolution and five size banks supply {len(ranks)} attention rows. Captured signs and head mask remain inputs.' if online else 'Actual trained operands through tensor390, rotary/recode, acknowledged append cache, production owner/reader and attention/spool. Head mask, rank-position and causal sizes are supplied inputs.'),
                 paper_matching=False,physical_advancement_allowed=False)
+    if predictor is not None:
+        result['head_prediction'] = prediction
+        result['scope'] = (f'One trained layer-19 projection frame. The shared array predicts heads from '
+                           f'acknowledged cache writes and supplies the mask for {len(ranks)} attention rows. '
+                           'Merge signs and classifier calibration are supplied inputs.')
     (work/'qualification.json').write_text(json.dumps(result,indent=2)+'\n')
     print(json.dumps(result),flush=True)
     return not errors
@@ -187,4 +225,5 @@ if __name__=='__main__':
     p.add_argument('--comparisons',type=Path)
     p.add_argument('--query',type=int,default=150)
     p.add_argument('--all-queries',action='store_true',help='Consume every causal row before retiring the computed frame')
-    a=p.parse_args();raise SystemExit(0 if run(a.work,a.frame,a.row,a.full,a.online_merge,a.causal,a.comparisons,a.query,a.all_queries) else 1)
+    p.add_argument('--predictor', type=Path, help='Derive the head mask in hardware from this frame using trained calibration')
+    a=p.parse_args();raise SystemExit(0 if run(a.work,a.frame,a.row,a.full,a.online_merge,a.causal,a.comparisons,a.query,a.all_queries,a.predictor) else 1)
