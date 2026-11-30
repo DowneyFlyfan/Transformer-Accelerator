@@ -19,6 +19,8 @@ def register_flush(source):
             1,
         ),
     )
+    if all(source.count(after) == expected for _, after, expected in replacements):
+        return source
     for before, after, expected in replacements:
         if source.count(before) != expected:
             raise ValueError(f"Unexpected projection sequencer source near {before!r}")

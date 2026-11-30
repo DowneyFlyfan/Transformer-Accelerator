@@ -89,7 +89,7 @@ module tri_oracle_external_tensor390 (
   logic invalid_config,selected_row_kept,valid_response;
   logic [64:0] activation_end,weight_end,up_end,feature_bytes;
   int logical_row;
-  logic owner_rst_n;
+  logic owner_rst_n,flush_active;
 
 
 
@@ -175,7 +175,7 @@ module tri_oracle_external_tensor390 (
     done_valid=state==DONE;done_tag=tag;
     req_valid=state==REQUEST;
     rsp_ready=state==RESPONSE || state==DRAIN;
-    owner_rst_n=rst_n && state!=FLUSH;
+    owner_rst_n=rst_n && !flush_active;
     valid_response=state==RESPONSE && rsp_valid && !rsp_error && rsp_last==(beat_index+5'd1==req_length);
     load_valid=0;load_core=0;load_kind=0;load_addr=0;load_data=0;load_row_enable='1;
     if(state==LOAD_MASK)begin
@@ -204,7 +204,7 @@ module tri_oracle_external_tensor390 (
   always_ff @(posedge clk or negedge rst_n)begin
     if(!rst_n)begin
       local_scores<=0;score_cluster<=0;single_core_scores<=0;score_core<=0;
-      state<=IDLE;tag<=0;tokens<=0;feature_words<=0;part_words<=0;dense_rows<=0;count<=0;
+      state<=IDLE;flush_active<=0;tag<=0;tokens<=0;feature_words<=0;part_words<=0;dense_rows<=0;count<=0;
       channels<=0;keep<=0;activation_base<=0;weight_base<=0;up_weight_base<=0;activation_stride<=0;paired<=0;
       validate_column<=0;mask_core<=0;mask_token<=0;activation_token<=0;activation_part<=0;
       activation_word<=0;activation_mode<=0;activation_buffer<=0;broadcast_cluster<=0;
@@ -212,6 +212,10 @@ module tri_oracle_external_tensor390 (
       offset<=0;address_base<=0;address_low_sum<=0;req_address<=0;req_length<=0;beat_index<=0;
       done_error<=0;flush_second<=0;burst_owned<=0;active_words<=0;clear_word<=0;
     end else begin
+      // Capture the final transition, including load-error priority. A binary
+      // state decoder can pulse an asynchronous reset between clock edges.
+      state_t next_state;
+      next_state=state;
       // Ownership ends only at an actually accepted LAST, including malformed
       // response bursts. Local broadcast cycles do not end a peer transaction.
       if(state==REQUEST && req_ready)burst_owned<=1;
@@ -229,29 +233,29 @@ module tri_oracle_external_tensor390 (
               softmax_request.score_core ? softmax_request.owner[1:0] : 2'b00} : 5'd0;mask_token<=0;activation_token<=0;activation_part<=0;
           activation_word<=0;weight_core<=0;weight_row<=0;tile_start<=0;chunk_word<=0;
           done_error<=invalid_config;flush_second<=0;active_words<=0;clear_word<=0;
-          state<=state_t'(invalid_config ? FLUSH : VALIDATE);
+          next_state=state_t'(invalid_config ? FLUSH : VALIDATE);
         end
         VALIDATE:begin
           if(17'(channels[int'(validate_column)*16+:16])>=dense_rows)begin
-            done_error<=1;flush_second<=0;state<=FLUSH;
-          end else if(validate_column+8'd1==count)state<=LOAD_MASK;
+            done_error<=1;flush_second<=0;next_state=FLUSH;
+          end else if(validate_column+8'd1==count)next_state=LOAD_MASK;
           else validate_column<=validate_column+8'd1;
         end
         LOAD_MASK:begin
           if(5'(mask_token)+5'd1==tokens)begin
             mask_token<=0;
-            if(mask_core==last_core)state<=ACT_PREPARE;
+            if(mask_core==last_core)next_state=ACT_PREPARE;
             else mask_core<=mask_core+5'd1;
           end else mask_token<=mask_token+4'd1;
         end
-        ACT_PREPARE:begin activation_mode<=1;state<=ADDRESS_OFFSET;end
+        ACT_PREPARE:begin activation_mode<=1;next_state=ADDRESS_OFFSET;end
         WEIGHT_SELECT:begin
           activation_mode<=0;
           if(selected_row_kept && selected_part_active)begin
-            selected_channel<=channels[logical_row*16+:16];chunk_word<=0;state<=WEIGHT_CHUNK;
+            selected_channel<=channels[logical_row*16+:16];chunk_word<=0;next_state=WEIGHT_CHUNK;
           end else if(weight_row==31)begin
             weight_row<=0;
-            if(weight_core==last_core)state<=EXECUTE;
+            if(weight_core==last_core)next_state=EXECUTE;
             else weight_core<=weight_core+5'd1;
           end else weight_row<=weight_row+5'd1;
         end
@@ -267,30 +271,30 @@ module tri_oracle_external_tensor390 (
             address_base<=paired && weight_row[4] ? up_weight_base : weight_base;
             req_length<=active_run;
           end
-          state<=ADDRESS_LOW;
+          next_state=ADDRESS_LOW;
         end
         ADDRESS_LOW:begin
-          address_low_sum<={1'b0,address_base[31:0]}+{1'b0,offset[31:0]};state<=ADDRESS_HIGH;
+          address_low_sum<={1'b0,address_base[31:0]}+{1'b0,offset[31:0]};next_state=ADDRESS_HIGH;
         end
         ADDRESS_HIGH:begin
-          if(offset[64] || address_high_sum[32])begin done_error<=1;flush_second<=0;state<=FLUSH;end
-          else begin req_address<={address_high_sum[31:0],address_low_sum[31:0]};state<=REQUEST;end
+          if(offset[64] || address_high_sum[32])begin done_error<=1;flush_second<=0;next_state=FLUSH;end
+          else begin req_address<={address_high_sum[31:0],address_low_sum[31:0]};next_state=REQUEST;end
         end
-        REQUEST:if(req_ready)begin beat_index<=0;state<=state_t'(done_error ? DRAIN : RESPONSE);end
+        REQUEST:if(req_ready)begin beat_index<=0;next_state=state_t'(done_error ? DRAIN : RESPONSE);end
         RESPONSE:if(rsp_valid)begin
           if(!valid_response)begin
-            done_error<=1;flush_second<=0;state<=state_t'(rsp_last ? FLUSH : DRAIN);
+            done_error<=1;flush_second<=0;next_state=state_t'(rsp_last ? FLUSH : DRAIN);
           end else if(activation_mode)begin
             active_words[int'(activation_part)*32+int'(activation_word)+int'(beat_index)]<=
               active_words[int'(activation_part)*32+int'(activation_word)+int'(beat_index)] || (|rsp_data);
-            activation_buffer<=rsp_data;broadcast_cluster<=first_cluster;state<=ACT_BROADCAST;
-          end else if(rsp_last)state<=NEXT_BURST;
+            activation_buffer<=rsp_data;broadcast_cluster<=first_cluster;next_state=ACT_BROADCAST;
+          end else if(rsp_last)next_state=NEXT_BURST;
           else beat_index<=beat_index+5'd1;
         end
         ACT_BROADCAST:begin
           if(broadcast_cluster==last_cluster)begin
-            if(beat_index+5'd1==req_length)state<=NEXT_BURST;
-            else begin beat_index<=beat_index+5'd1;state<=RESPONSE;end
+            if(beat_index+5'd1==req_length)next_state=NEXT_BURST;
+            else begin beat_index<=beat_index+5'd1;next_state=RESPONSE;end
           end else broadcast_cluster<=broadcast_cluster+3'd1;
         end
         NEXT_BURST:begin
@@ -300,53 +304,55 @@ module tri_oracle_external_tensor390 (
               if(single_core_scores || activation_part==3)begin
                 activation_part<=0;
                 if(5'(activation_token)+5'd1==tokens)begin
-                  activation_mode<=0;weight_core<=first_core;clear_word<=0;state<=CLEAR_WEIGHTS;
-                end else begin activation_token<=activation_token+4'd1;state<=ADDRESS_OFFSET;end
-              end else begin activation_part<=activation_part+2'd1;state<=ADDRESS_OFFSET;end
-            end else begin activation_word<=activation_word+8'(req_length);state<=ADDRESS_OFFSET;end
-          end else begin chunk_word<=chunk_word+6'(req_length);state<=WEIGHT_CHUNK;end
+                  activation_mode<=0;weight_core<=first_core;clear_word<=0;next_state=CLEAR_WEIGHTS;
+                end else begin activation_token<=activation_token+4'd1;next_state=ADDRESS_OFFSET;end
+              end else begin activation_part<=activation_part+2'd1;next_state=ADDRESS_OFFSET;end
+            end else begin activation_word<=activation_word+8'(req_length);next_state=ADDRESS_OFFSET;end
+          end else begin chunk_word<=chunk_word+6'(req_length);next_state=WEIGHT_CHUNK;end
         end
         CLEAR_WEIGHTS:begin
           if(clear_word+6'd1==tile_words)begin
             clear_word<=0;
-            if(weight_core==last_core)begin weight_core<=first_core;weight_row<=0;chunk_word<=0;state<=WEIGHT_SELECT;end
+            if(weight_core==last_core)begin weight_core<=first_core;weight_row<=0;chunk_word<=0;next_state=WEIGHT_SELECT;end
             else weight_core<=weight_core+5'd1;
           end else clear_word<=clear_word+6'd1;
         end
         WEIGHT_CHUNK:begin
           if(chunk_word>=tile_words)begin
-            chunk_word<=0;state<=WEIGHT_SELECT;
+            chunk_word<=0;next_state=WEIGHT_SELECT;
             if(weight_row==31)begin
               weight_row<=0;
-              if(weight_core==last_core)state<=EXECUTE;
+              if(weight_core==last_core)next_state=EXECUTE;
               else weight_core<=weight_core+5'd1;
             end else weight_row<=weight_row+5'd1;
           end else if(!active_words[int'(weight_part)*32+int'(chunk_word)])chunk_word<=chunk_word+6'd1;
-          else state<=ADDRESS_OFFSET;
+          else next_state=ADDRESS_OFFSET;
         end
-        EXECUTE:if(sequence_ready)state<=WAIT_EXECUTE;
+        EXECUTE:if(sequence_ready)next_state=WAIT_EXECUTE;
         WAIT_EXECUTE:if(sequence_done_valid)begin
-          if(sequence_done_error || sequence_done_tag!=tag)begin done_error<=1;flush_second<=0;state<=FLUSH;end
-          else if(9'(tile_start)+9'(tile_words)==9'(part_words))state<=DONE;
+          if(sequence_done_error || sequence_done_tag!=tag)begin done_error<=1;flush_second<=0;next_state=FLUSH;end
+          else if(9'(tile_start)+9'(tile_words)==9'(part_words))next_state=DONE;
           else begin
             tile_start<=tile_start+8'(tile_words);weight_core<=0;weight_row<=0;chunk_word<=0;
-            activation_token<=0;activation_part<=0;activation_word<=0;active_words<=0;state<=ACT_PREPARE;
+            activation_token<=0;activation_part<=0;activation_word<=0;active_words<=0;next_state=ACT_PREPARE;
           end
         end
-        DRAIN:if(rsp_valid && rsp_last)begin flush_second<=0;state<=FLUSH;end
-        FLUSH:if(flush_second)state<=DONE;else flush_second<=1;
-        DONE:if(done_ready)state<=IDLE;
-        default:begin done_error<=1;flush_second<=0;state<=FLUSH;end
+        DRAIN:if(rsp_valid && rsp_last)begin flush_second<=0;next_state=FLUSH;end
+        FLUSH:if(flush_second)next_state=DONE;else flush_second<=1;
+        DONE:if(done_ready)next_state=IDLE;
+        default:begin done_error<=1;flush_second<=0;next_state=FLUSH;end
       endcase
       if(load_error && state!=IDLE && state!=DONE && state!=FLUSH)begin
         done_error<=1;flush_second<=0;
         if(state==REQUEST)begin
           // Once offered, keep request metadata/valid stable until accepted;
           // an error latched during that stall must drain the accepted burst.
-          if(req_ready)state<=DRAIN;
-        end else if(burst_owned && !(rsp_valid && rsp_ready && rsp_last))state<=DRAIN;
-        else state<=FLUSH;
+          if(req_ready)next_state=DRAIN;
+        end else if(burst_owned && !(rsp_valid && rsp_ready && rsp_last))next_state=DRAIN;
+        else next_state=FLUSH;
       end
+      state<=next_state;
+      flush_active<=next_state==FLUSH;
     end
   end
 endmodule

@@ -44,6 +44,7 @@ module tri_oracle_batched_projection356 (
 );
   typedef enum logic [1:0] {IDLE,RUN,FLUSH,DONE} state_t;
   state_t state;
+  logic flush_active;
   logic [31:0] tag;
   logic [4:0] tokens,weight_base,mask_base;
   logic [5:0] strips;
@@ -74,7 +75,7 @@ module tri_oracle_batched_projection356 (
       if(state==RUN && all_results && clusters[cluster] && backend_out_output[cluster*4+:4]!=retire_token)bad_result=1;
     final_strip=6'(retire_strip)+6'd1==strips;
     in_ready=state==IDLE;
-    backend_rst_n=rst_n && state!=FLUSH;
+    backend_rst_n=rst_n && !flush_active;
     backend_cmd_valid=state==RUN && issued<total_commands && !bad_result;
     backend_cmd_weight=weight_base+issue_strip;
     backend_cmd_mask=mask_base+5'(issue_token);
@@ -92,7 +93,7 @@ module tri_oracle_batched_projection356 (
 
   always_ff @(posedge clk or negedge rst_n) begin
     if(!rst_n)begin
-      state<=IDLE;tag<=0;tokens<=0;weight_base<=0;mask_base<=0;strips<=0;
+      state<=IDLE;flush_active<=0;tag<=0;tokens<=0;weight_base<=0;mask_base<=0;strips<=0;
       activation_base<=0;activation_stride<=0;issued<=0;retired<=0;total_commands<=0;
       issue_token<=0;retire_token<=0;issue_strip<=0;retire_strip<=0;
       accumulate<=0;publish<=0;done_error<=0;flush_second<=0;
@@ -105,7 +106,7 @@ module tri_oracle_batched_projection356 (
         accumulate<=in_accumulate;publish<=in_publish;total_commands<=10'(in_tokens)*10'(in_strips);
         issued<=0;retired<=0;issue_token<=0;retire_token<=0;issue_strip<=0;retire_strip<=0;
         done_error<=invalid_config;
-        if(invalid_config)begin context_valid<=0;flush_second<=0;state<=FLUSH;end
+        if(invalid_config)begin context_valid<=0;flush_second<=0;flush_active<=1;state<=FLUSH;end
         else begin
           if(!in_accumulate)begin
             context_clusters<=in_clusters;context_valid<=1;context_tag<=in_tag;context_tokens<=in_tokens;
@@ -115,7 +116,7 @@ module tri_oracle_batched_projection356 (
         end
       end
       RUN:begin
-        if(bad_result)begin context_valid<=0;done_error<=1;flush_second<=0;state<=FLUSH;end
+        if(bad_result)begin context_valid<=0;done_error<=1;flush_second<=0;flush_active<=1;state<=FLUSH;end
         else begin
           if(accept_command)begin
             issued<=issued+1'b1;
@@ -133,9 +134,12 @@ module tri_oracle_batched_projection356 (
           end
         end
       end
-      FLUSH:if(flush_second)state<=DONE;else flush_second<=1;
+      FLUSH:if(flush_second)begin
+        flush_active<=0;
+        state<=DONE;
+      end else flush_second<=1;
       DONE:if(done_ready)state<=IDLE;
-      default:begin context_valid<=0;done_error<=1;flush_second<=0;state<=FLUSH;end
+      default:begin context_valid<=0;done_error<=1;flush_second<=0;flush_active<=1;state<=FLUSH;end
     endcase
   end
 endmodule
