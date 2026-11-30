@@ -115,7 +115,7 @@ module retained_frame_attention_e2e_tb;
     int first_header,first_beat,first_command,first_job,first_write,tensor_token;
     int rows_checked=0, requested_rows=1, frame_cache_reads=0, frame_size_reads=0;
     int rows_started=0,probabilities=0,probability_lasts=0,retire_acks=0;
-    int trace_fd,code_fd,write_index,cache_beat,operand_left=0;
+    int trace_fd,code_fd,write_index,cache_words_left,operand_left=0;
     logic [63:0] activation[SLOTS*256],weights[655360];
     logic [511:0] cosines[SLOTS],sines[SLOTS],expected[HEADS*SLOTS],stored[HEADS*SLOTS];
     logic [2047:0] raw[HEADS*SLOTS],raw_gold[32];
@@ -128,7 +128,8 @@ module retained_frame_attention_e2e_tb;
     int queries[32];
     logic [2559:0] channels;
     logic [63:0] operand_cursor;
-    logic [511:0] pending_cache_write,cache_payload;
+    logic [511:0] pending_cache_write;
+    logic [63:0] cache_cursor;
     logic [63:0] scratch_memory[2304],pending_scratch[16];
     bit scratch_written[2304];
     logic writing=0,write_reply=0,reading=0;
@@ -162,17 +163,21 @@ module retained_frame_attention_e2e_tb;
     logic classifier_reset_n;
     logic [399:0] physical_head_request;
     logic [72:0] physical_head_response;
-`ifdef TRI_ORACLE_RETAINED_E2E_PREDICT_MASK
-    `include "verilog/attention_post/retained_frame_head_prediction.svh"
-`else
+    logic [1023:0] cfg_head_alphas;
     assign physical_drive=fabric_request;
     assign fabric_response=physical_return;
-    assign physical_head_request='0;
-    assign classifier_reset_n=physical_drive.rst_n;
+`ifdef TRI_ORACLE_RETAINED_E2E_PREDICT_MASK
+    localparam bit PREDICT_HEADS=1;
+    `include "verilog/attention_post/retained_frame_head_prediction.svh"
+`else
+    localparam bit PREDICT_HEADS=0;
+    assign cfg_head_alphas='0;
     assign row_streaming=row_config[0][31:0];
 `endif
 
-    tri_oracle_retained_frame_attention dut (.*);
+    tri_oracle_retained_frame_attention #(.PREDICT_HEADS(PREDICT_HEADS)) dut (
+        .classifier_rst_n(classifier_reset_n),.head_request(physical_head_request),.head_response(physical_head_response),.*
+    );
     tri_oracle_compute_fabric #(
         .AGGREGATOR_SIGN_BANK(1), .AGGREGATOR_MERGE_TABLE(1), .LOCAL_TOKEN_SIZES(1),
         .LOCAL_TOKEN_MERGE(1), .CORE_STRIP_PREDICTOR(1), .CORE_HEAD_PREDICTOR(1)
@@ -227,7 +232,9 @@ module retained_frame_attention_e2e_tb;
     assign cache_write_ready=rst_n && !cache_write_rsp_valid && cycles%7!=2;
     assign cache_write_rsp_error=0;
     assign memory_read_ready=rst_n && !memory_rsp_valid && cycles%4!=2;
-    assign memory_rsp_data=cache_payload[cache_beat*64+:64];assign memory_rsp_last=cache_beat==7;
+    assign memory_rsp_data=memory_rsp_valid ?
+        stored[int'((cache_cursor-CACHE)>>16)*SLOTS+int'(cache_cursor[15:6])][64*int'(cache_cursor[5:3])+:64] : 64'd0;
+    assign memory_rsp_last=cache_words_left==1;
     assign memory_rsp_error=0;
     assign row_tag=TAG;assign row_generation=GENERATION;assign row_layer=19;assign row_epoch=EPOCH;
     assign row_query=16'(active_rank);
@@ -341,14 +348,19 @@ module retained_frame_attention_e2e_tb;
             head=int'((memory_read_address-CACHE)/65536);slot=int'(((memory_read_address-CACHE)%65536)/64);
             index=head*SLOTS+slot;
             check(frame_ready && !projection_owned && memory_read_address>=CACHE &&
-                head<40 && slot<total_tokens && memory_read_address[5:0]==0 && stored_valid[index] &&
-                memory_read_length===8 && acks==40*total_tokens &&
-                dut.read_head===6'(head) && dut.read_slot===10'(slot),"read actual ACK-backed frame cache and logical coordinate");
-            cache_payload<=stored[index];cache_beat<=0;memory_rsp_valid<=1;cache_reads<=cache_reads+1;
+                head<40 && slot<total_tokens && stored_valid[index] && acks==40*total_tokens,
+                "physical cache reads use acknowledged writes");
+            if(!dut.prediction_busy)begin
+                check(memory_read_address[5:0]==0 && memory_read_length===8 &&
+                      dut.read_head===6'(head) && dut.read_slot===10'(slot),"attention cache burst coordinate");
+                cache_reads<=cache_reads+1;
+            end
+            cache_cursor<=memory_read_address;cache_words_left<=int'(memory_read_length);memory_rsp_valid<=1;
         end
         if(memory_rsp_valid && memory_rsp_ready)begin
-            cache_beats<=cache_beats+1;
-            if(cache_beat==7)memory_rsp_valid<=0;else cache_beat<=cache_beat+1;
+            if(!dut.prediction_busy)cache_beats<=cache_beats+1;
+            cache_words_left<=cache_words_left-1;cache_cursor<=cache_cursor+8;
+            if(cache_words_left==1)memory_rsp_valid<=0;
         end
         if(dut.read_result_valid && dut.read_result_ready)begin
             check(!dut.read_result_error && dut.read_result_tag===TAG && dut.read_result_generation===GENERATION &&
@@ -466,7 +478,7 @@ module retained_frame_attention_e2e_tb;
 `ifndef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
         size_rsp_valid=0;
 `endif
-        operand_cursor=0;cache_beat=0;cfg_shift_biases=0;first=0;tokens=0;angle_index=0;
+        operand_cursor=0;cache_words_left=0;cache_cursor=0;cfg_shift_biases=0;first=0;tokens=0;angle_index=0;
         for(int h=0;h<32;h++)queries[h]=0;
         check($value$plusargs("FRAME=%s",fixture) && $value$plusargs("ROW=%s",row_dir) &&
             $value$plusargs("TRACE=%s",trace_path) && $value$plusargs("OUTPUT=%s",code_path) &&
@@ -501,6 +513,9 @@ module retained_frame_attention_e2e_tb;
         for(int k=0;k<total_tokens;k++)check(!$isunknown(sizes[k]) && sizes[k]>0 && sizes[k]<=1023,"positive causal size");
 `endif
         trace_fd=$fopen(trace_path,"wb");code_fd=$fopen(code_path,"wb");check(trace_fd!=0 && code_fd!=0,"fresh actual captures");
+`ifdef TRI_ORACLE_RETAINED_E2E_PREDICT_MASK
+        load_prediction_vectors();
+`endif
         repeat(5)@(negedge clk);rst_n=1;
 `ifndef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
         row_valid=1;
@@ -534,7 +549,7 @@ module retained_frame_attention_e2e_tb;
 `ifdef TRI_ORACLE_RETAINED_E2E_LIVE_SIZES
         do @(negedge clk);while(frame_ready!==1'b1);
 `ifdef TRI_ORACLE_RETAINED_E2E_PREDICT_MASK
-        predict_retained_heads();
+        check_retained_heads();
 `endif
         build_live_sizes();
 `endif
