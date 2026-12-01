@@ -49,7 +49,7 @@ module tri_oracle_layer19_native_pre_tb;
         .pre_cfg_raw_frame_base(RAW),.pre_cfg_raw_frame_bytes(64'(246*8192)),
         .pre_cfg_metadata_base(META),.pre_cfg_metadata_bytes(64'(ROWS*16)),
         .pre_cfg_gamma_base(GAIN),.pre_cfg_gamma_bytes(64'd6144),.pre_cfg_compact_output_base(COMPACT),
-        .pre_cfg_gamma_exponent(-8'sd22),.pre_done_valid,.pre_done_ready,.pre_done_error,
+        .pre_cfg_gamma_exponent(-8'sd22),.pre_cfg_common_unit(-9'sd3),.pre_done_valid,.pre_done_ready,.pre_done_error,
         .pre_done_tag_base(done_tag),.pre_done_layer(done_layer),.pre_done_epoch(done_epoch),
         .pre_done_input_count(input_count),.pre_done_kept_count(kept_count),.epoch_fault,
         .metadata_needs_rebuild(needs_rebuild),.frame_protect(protect),.metadata_rebuilt(1'b0),

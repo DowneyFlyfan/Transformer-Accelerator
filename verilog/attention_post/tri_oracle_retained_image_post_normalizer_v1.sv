@@ -83,6 +83,7 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     input logic [63:0] pre_cfg_gamma_bytes,
     input logic [63:0] pre_cfg_compact_output_base,
     input logic signed [7:0] pre_cfg_gamma_exponent,
+    input logic signed [8:0] pre_cfg_common_unit,
     output logic store_acquire_valid,
     output logic store_release_valid,
     output logic store_req_valid,
@@ -202,13 +203,17 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     logic sizes_idle,sizes_prepared,sizes_error,sizes_release_ready,query_banks,accept_count;
     logic [9:0] bank_position,bank_origin,previous_bank_origin;
     logic origin_seen,origin_bad;
+    logic bias_busy,bias_prepared,bias_fault,bias_read,bias_accept_response;
+    logic [9:0] bias_word;
+    logic [95:0] resolved_biases;
     tri_oracle_token_size_types::request_t size_port_request;
     tri_oracle_token_size_types::response_t size_port_response;
-    wire stop_new=failed || cancel || frame_reset || epoch_fault;
-    assign reset_required=failed || frame_reset || epoch_fault;
+    wire stop_new=failed || cancel || frame_reset || epoch_fault || bias_fault;
+    assign reset_required=failed || frame_reset || epoch_fault || bias_fault;
     assign pre_cfg_ready=phase==AwaitPre && !stop_new && pre_ready;
-    assign cfg_ready=phase==Prepare && !stop_new && qkv_ready;
-    assign image_cfg_ready=phase==Prepare && !stop_new && frame_ready && post_cfg_ready;
+    assign cfg_ready=phase==Prepare && !stop_new && qkv_ready &&
+        (bias_prepared || (!bias_busy && (!cfg_valid || !valid_batch)));
+    assign image_cfg_ready=phase==Prepare && !stop_new && frame_ready && post_cfg_ready && !cfg_valid && !bias_busy;
     assign idle=phase==AwaitPre && normalizer_idle && !stop_new;
     assign image_end=11'(image_start)+11'(kept);
     assign compact_query=16'(image_start)+16'(rank);
@@ -216,8 +221,21 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     assign activation_address={1'b0,compact_base}-(65'(image_start)<<11)+(65'(cfg_slot)<<11);
     assign activation_bytes=65'(cfg_tokens)<<11;
     assign activation_last=activation_address+activation_bytes-1'b1;
-    assign valid_batch=cfg_epoch==epoch && cfg_layer==layer &&
+    assign valid_batch=cfg_epoch==epoch && cfg_layer==layer && cfg_tokens!=0 && cfg_tokens<=16 &&
+        11'(cfg_slot)+11'(cfg_tokens)<=1024 &&
         {1'b0,compact_base}>=(65'(image_start)<<11) && !activation_address[64] && !activation_last[64];
+
+    tri_oracle_pre_qkv_shift_bias_v1 activation_bias (
+        .clk,.rst_n,.cancel(cancel || failed || frame_reset || epoch_fault),
+        .begin_frame(pre_cfg_valid && pre_cfg_ready),.frame_common_unit(pre_cfg_common_unit),
+        .pre_tag,.image_start,.input_rows,.kept,.new_image,
+        .batch_offer(phase==Prepare && cfg_valid && valid_batch),.batch_accept(cfg_valid && cfg_ready),
+        .batch_slot(cfg_slot),.batch_tokens(cfg_tokens),.batch_tag(cfg_tag),.batch_generation(cfg_generation),
+        .text_biases(cfg_shift_biases),.biases(resolved_biases),.busy(bias_busy),.prepared(bias_prepared),.fault(bias_fault),
+        .req_valid(bias_read),.req_ready(phase==Prepare && desc_req_ready),.req_word(bias_word),
+        .rsp_valid(phase==Prepare && desc_rsp_valid),.rsp_ready(bias_accept_response),
+        .rsp_error(desc_rsp_error),.rsp_data(desc_rsp_data)
+    );
 
     function automatic logic disjoint(input logic [63:0] a,an,b,bn);
         logic [64:0] ae,be;
@@ -298,7 +316,7 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
             rank<=0; root<=0; previous_pre_rank<=0; image_start<=0; input_rows<=0; kept<=0;
             new_image<=0; layer<=0; epoch<=0; pre_tag<=0; compact_base<=0; saved<='0;
         end else begin
-            if(phase!=AwaitPre && (cancel || epoch_fault || frame_reset)) failed<=1;
+            if(phase!=AwaitPre && (cancel || epoch_fault || frame_reset || bias_fault)) failed<=1;
             if(!stop_new) case(phase)
                 AwaitPre: if(pre_cfg_valid && pre_cfg_ready) begin
                     pre_tag<=pre_cfg_tag_base; layer<=pre_cfg_layer; epoch<=pre_cfg_epoch;
@@ -404,7 +422,8 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     assign rd_length=scalar_rows ? frame_length : norm_length;
 
     tri_oracle_retained_frame_output #(.PREDICT_HEADS(PREDICT_HEADS)) attention (
-        .cfg_valid(cfg_valid && phase==Prepare && !stop_new && valid_batch),.cfg_ready(qkv_ready),
+        .cfg_valid(cfg_valid && phase==Prepare && !stop_new && valid_batch && bias_prepared),.cfg_ready(qkv_ready),
+        .cfg_shift_biases(resolved_biases),
         .cfg_activation_base(activation_address[63:0]),.cfg_activation_bytes(activation_bytes[63:0]),
         // Cancelling an idle, already-published row can retire the QKV frame.
         // Only interrupt an incumbent operation; the upper fault latch fences
@@ -446,11 +465,12 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
         .read_req_valid(norm_read),.read_req_ready(!scalar_rows && rd_req_ready),.read_req_address(norm_address),
         .read_req_length(norm_length),.read_rsp_valid(!scalar_rows && rd_rsp_valid),.read_rsp_ready(norm_read_ready),
         .read_rsp_error(rd_error),.read_rsp_data(rd_data),.read_rsp_last(rd_last),
-        .next_req_valid(phase==DescriptorOffer || (downstream && next_req_valid)),.next_req_ready(desc_req_ready),
+        .next_req_valid((phase==Prepare && bias_read) || phase==DescriptorOffer || (downstream && next_req_valid)),
+        .next_req_ready(desc_req_ready),
         .next_req_write(downstream && next_req_write),.next_req_data(next_req_data),
-        .next_req_word(downstream ? next_req_word : 10'd256+rank),
+        .next_req_word(downstream ? next_req_word : phase==Prepare ? bias_word : 10'd256+rank),
         .next_rsp_valid(desc_rsp_valid),.next_rsp_error(desc_rsp_error),.next_rsp_data(desc_rsp_data),
-        .next_rsp_ready(phase==DescriptorWait || (downstream && next_rsp_ready)),
+        .next_rsp_ready((phase==Prepare && bias_accept_response) || phase==DescriptorWait || (downstream && next_rsp_ready)),
         .next_release_valid(downstream && next_release_valid),.next_release_ready(normal_release_ready),
         .next_size_request(size_port_request),.next_size_response(size_port_response),.next_size_out_origin(bank_origin),
         .post_cfg_valid(phase==PostOffer),.post_cfg_ready,.post_cfg_tag_base(saved.target_tag_base),

@@ -28,6 +28,7 @@ def image_post_sources():
         "tri_oracle_post_normalized_row_writer_v1.sv",
         "tri_oracle_post_feature_store_v1.sv",
         "tri_oracle_pre_post_normalizer_frame_next_c_v1.sv",
+        "attention_post/tri_oracle_pre_qkv_shift_bias_v1.sv",
         "attention_post/tri_oracle_retained_image_post_normalizer_v1.sv",
     )
     lines.extend(f'`include "verilog/{name}"' for name in files)

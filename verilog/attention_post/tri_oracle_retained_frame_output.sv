@@ -6,7 +6,7 @@
 // prompt position supplied by the retained-position map. Lease the frame cache,
 // model weights and row allocations until the public terminal handshake. This is a
 // row endpoint; retiring the source frame does not publish a target frame.
-module tri_oracle_retained_frame_output #(parameter bit PREDICT_HEADS=1) (
+module tri_oracle_retained_frame_output #(parameter bit PREDICT_HEADS=1, SUPPORT_TEXT=0) (
     input wire logic clk,rst_n,cancel,
     input wire logic cfg_valid,output wire logic cfg_ready,
     input wire logic [10:0] cfg_frame_tokens,
@@ -102,6 +102,8 @@ module tri_oracle_retained_frame_output #(parameter bit PREDICT_HEADS=1) (
     logic cancel_seen,frame_result_bad,may_admit,admit,may_retire,completed_row;
     logic [63:0] leased_cache_base,leased_cache_bytes,leased_weight_base,leased_weight_bytes;
     logic [32:0] requested_tag;
+    logic text_row,mixed_buffers;
+    logic [10:0] image_end;
 
     // On the first batch of a generation the cache has no visible members.
     // Appends must use the same cache and model-weight allocations. Activation
@@ -113,30 +115,48 @@ module tri_oracle_retained_frame_output #(parameter bit PREDICT_HEADS=1) (
         end
     end
 
+    assign image_end=11'(row_post_job.image_start)+11'(row_post_job.row_count);
+    assign text_row=SUPPORT_TEXT && (row_query<16'(row_post_job.image_start) || row_query>=16'(image_end));
+    assign mixed_buffers=SUPPORT_TEXT && committed_tokens>11'(row_post_job.row_count);
     always_comb begin
         post_job=row_post_job;
+        post_job.frame_tokens=committed_tokens;
+        if(!mixed_buffers) begin
+            post_job.text_source_base=0; post_job.text_source_bytes=0;
+            post_job.text_target_base=0; post_job.text_target_bytes=0;
+        end
+        if(!text_row) post_job.text_source_unit=0;
         post_job.source_tag=row_tag;
         post_job.layer=row_layer;
         post_job.source_epoch=row_epoch;
-        post_job.raw_rank=10'(row_query)-row_post_job.image_start;
-        post_job.original_root=10'(row_query_position)-row_post_job.image_start;
+        post_job.raw_rank=text_row ? 10'(row_query) : 10'(row_query)-row_post_job.image_start;
+        post_job.original_root=text_row ? 10'(row_query_position) : 10'(row_query_position)-row_post_job.image_start;
         post_job.O_units=row_output_units;
         descriptor_unknown=0;
         // synthesis translate_off
         descriptor_unknown=$isunknown({post_job,row_query,row_query_position,row_o_weight_base,row_o_weight_bytes});
         // synthesis translate_on
         bad_image_row=descriptor_unknown || post_job.layer>=22 || post_job.row_count==0 || post_job.row_count>576 ||
-            11'(post_job.image_start)+11'(post_job.row_count)>committed_tokens ||
-            row_query<16'(post_job.image_start) ||
-            row_query>=16'(post_job.image_start)+16'(post_job.row_count) ||
-            row_query_position>=11'd1024 || row_query_position<11'(post_job.image_start) ||
-            row_query_position>=11'(post_job.image_start)+11'd576;
+            image_end>committed_tokens || committed_tokens>11'd1024 ||
+            row_query>=16'(committed_tokens) || row_query_position>=11'd1024;
+        if(text_row) begin
+            if(17'(row_query_position)!=(row_query<16'(post_job.image_start) ? 17'(row_query) :
+                    17'(row_query)-17'(post_job.row_count)+17'd576)) bad_image_row=1;
+            for(int g=0;g<32;g++) begin
+                integer shift;
+                shift=int'($signed(post_job.O_units[9*g+:9]))-int'(post_job.text_source_unit)-6;
+                if(shift<0 || shift>31) bad_image_row=1;
+            end
+        end else if(row_query<16'(post_job.image_start) || row_query>=16'(image_end) ||
+                    row_query_position<11'(post_job.image_start) ||
+                    row_query_position>=11'(post_job.image_start)+11'd576) bad_image_row=1;
     end
 
     // The scalar and cache ports may reach the same physical memory. Check
     // writable ranges against every still-live source before the first write.
     localparam int Spool=0, Codes=1, OCodes=2, TargetRaw=3, TargetMeta=4,
-                   SourceRaw=5, SourceMeta=6, Weights=7, FrameCache=8, FrameWeights=9, RangeCount=10;
+                   TextTarget=5, SourceRaw=6, SourceMeta=7, Weights=8, FrameCache=9, FrameWeights=10,
+                   TextSource=11, RangeCount=12;
     logic [63:0] base[RangeCount],size_bytes[RangeCount];
     logic [64:0] end_address[RangeCount],required_raw_bytes,required_metadata_bytes;
     always_comb begin
@@ -150,9 +170,14 @@ module tri_oracle_retained_frame_output #(parameter bit PREDICT_HEADS=1) (
         base[Weights]=row_o_weight_base;            size_bytes[Weights]=row_o_weight_bytes;
         base[FrameCache]=leased_cache_base;         size_bytes[FrameCache]=leased_cache_bytes;
         base[FrameWeights]=leased_weight_base;      size_bytes[FrameWeights]=leased_weight_bytes;
+        base[TextSource]=post_job.text_source_base; size_bytes[TextSource]=post_job.text_source_bytes;
+        base[TextTarget]=post_job.text_target_base; size_bytes[TextTarget]=post_job.text_target_bytes;
         required_raw_bytes=(65'(post_job.image_start)+65'(post_job.row_count))<<13;
         required_metadata_bytes=65'(post_job.row_count)<<4;
         requested_tag={1'b0,post_job.target_tag_base}+33'(post_job.raw_rank);
+        // Images occupy [base,base+row_count). Prefix text follows the
+        // images in the tag space. Suffix text retains the compact query tag.
+        if(text_row && row_query<16'(post_job.image_start)) requested_tag+=33'(post_job.row_count);
         bad_allocations=post_job.O_bytes<2048 || row_o_weight_bytes<4194304 ||
             post_job.O_base[5:0]!=0 || row_o_weight_base[2:0]!=0 ||
             post_job.raw_base[5:0]!=0 || post_job.raw_bytes[5:0]!=0 ||
@@ -162,13 +187,19 @@ module tri_oracle_retained_frame_output #(parameter bit PREDICT_HEADS=1) (
             65'(post_job.raw_bytes)<required_raw_bytes || 65'(post_job.target_raw_bytes)<required_raw_bytes ||
             65'(post_job.metadata_bytes)<required_metadata_bytes || 65'(post_job.target_metadata_bytes)<required_metadata_bytes ||
             {1'b0,post_job.target_tag_base}+33'd575>33'h0ffffffff;
+        if(mixed_buffers && (post_job.text_source_base[5:0]!=0 || post_job.text_target_base[5:0]!=0 ||
+                65'(post_job.text_source_bytes)<(65'(committed_tokens)<<14) ||
+                65'(post_job.text_target_bytes)<(65'(committed_tokens)<<13) || requested_tag[32]))
+            bad_allocations=1;
         for(int i=0;i<RangeCount;i++) begin
             end_address[i]={1'b0,base[i]}+{1'b0,size_bytes[i]}-1'b1;
-            if(size_bytes[i]==0 || end_address[i][64]) bad_allocations=1;
+            if((mixed_buffers || (i!=TextTarget && i!=TextSource)) &&
+               (size_bytes[i]==0 || end_address[i][64])) bad_allocations=1;
         end
-        for(int i=0;i<=TargetMeta;i++)
+        for(int i=0;i<=TextTarget;i++)
             for(int j=i+1;j<RangeCount;j++)
-                if({1'b0,base[i]}<=end_address[j] && {1'b0,base[j]}<=end_address[i]) bad_allocations=1;
+                if((mixed_buffers || (i!=TextTarget && j!=TextTarget && j!=TextSource)) &&
+                   {1'b0,base[i]}<=end_address[j] && {1'b0,base[j]}<=end_address[i]) bad_allocations=1;
     end
     assign may_admit=rst_n && state==Idle && !cancel && !reset_required;
     assign cfg_ready=may_admit && frame_cfg_ready;
@@ -278,7 +309,7 @@ module tri_oracle_retained_frame_output #(parameter bit PREDICT_HEADS=1) (
         .wr_rsp_valid(!post_owned && wr_rsp_valid),.wr_rsp_ready(frame_mem.wr_rsp_ready),.*
     );
 
-    tri_oracle_attention_output_row_v1 output_row (
+    tri_oracle_attention_output_row_v1 #(.SUPPORT_TEXT(SUPPORT_TEXT)) output_row (
         .clk,.rst_n,.owner_held(1'b1),.cancel(post_owned && cancel),
         .cfg_valid(admit),.cfg_ready(post_cfg_ready),.cfg_job(post_job),.cfg_query(row_query),
         .cfg_code_base(row_code_base),.cfg_code_bytes(64'd2048),

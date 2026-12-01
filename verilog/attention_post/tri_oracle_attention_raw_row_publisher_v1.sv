@@ -3,6 +3,11 @@
 
 package tri_oracle_attention_raw_row_types_v1;
     typedef struct packed {
+        // Mixed frames retain these separate signed-35 text / replay arenas.
+        // New fields precede the original image descriptor to preserve its bit order.
+        logic [63:0] text_source_base,text_source_bytes,text_target_base,text_target_bytes;
+        logic signed [9:0] text_source_unit;
+        logic [10:0] frame_tokens;
         logic [31:0] source_tag,target_tag_base;
         logic [4:0] layer;
         logic [15:0] source_epoch,target_epoch;
@@ -121,7 +126,12 @@ module tri_oracle_attention_raw_row_publisher_v1 (
     always_comb begin
         cfg_unknown=0;data_unknown=0;
         // synthesis translate_off
-        cfg_unknown=$isunknown(cfg_job);
+        cfg_unknown=$isunknown({cfg_job.source_tag,cfg_job.target_tag_base,cfg_job.layer,
+            cfg_job.source_epoch,cfg_job.target_epoch,cfg_job.image_start,cfg_job.row_count,
+            cfg_job.raw_rank,cfg_job.original_root,cfg_job.raw_base,cfg_job.raw_bytes,
+            cfg_job.metadata_base,cfg_job.metadata_bytes,cfg_job.O_base,cfg_job.O_bytes,
+            cfg_job.target_raw_base,cfg_job.target_raw_bytes,cfg_job.target_metadata_base,
+            cfg_job.target_metadata_bytes,cfg_job.O_units});
         data_unknown=$isunknown(rd_data);
         // synthesis translate_on
     end
