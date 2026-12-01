@@ -1,5 +1,6 @@
 `timescale 1ns/1ps
-module tri_oracle_attention_residual_store_tb;
+module tri_oracle_attention_residual_store_tb #(parameter int TOKEN_PAIRS = 1);
+    localparam int STRIPS = 512;
     logic clk = 0, rst_n = 0;
     always #5 clk = ~clk;
 
@@ -22,7 +23,7 @@ module tri_oracle_attention_residual_store_tb;
     logic ce_n, we_n;
     logic [8:0] address;
     logic [255:0] bank_in, bank_out;
-    logic [708:0] vectors [576];
+    logic [708:0] vectors [TOKEN_PAIRS == 1 ? 576 : TOKEN_PAIRS*STRIPS];
     string fixture;
     int cycle, written, normalized, accepted, simultaneous, write_stalls, norm_stalls;
 
@@ -65,14 +66,14 @@ module tri_oracle_attention_residual_store_tb;
     always @(posedge clk) if (rst_n) begin
         if (write_valid) begin
             if (written >= accepted || write_row !== 9'(address_at(written)) ||
-                write_data !== vectors[address_at(written)][580:349])
+                write_data !== vectors[(written/STRIPS)*STRIPS + address_at(written)][580:349])
                 $fatal(1, "ATTENTION_RESIDUAL_STORE_WRITE index=%0d accepted=%0d", written, accepted);
             if (write_ready) written++;
             else write_stalls++;
         end
         if (norm_valid) begin
             if (normalized >= accepted || norm_row !== 9'(address_at(normalized)) ||
-                norm_data !== vectors[address_at(normalized)][708:581])
+                norm_data !== vectors[(normalized/STRIPS)*STRIPS + address_at(normalized)][708:581])
                 $fatal(1, "ATTENTION_RESIDUAL_STORE_NORMALIZE index=%0d accepted=%0d", normalized, accepted);
             if (norm_ready) normalized++;
             else norm_stalls++;
@@ -88,38 +89,41 @@ module tri_oracle_attention_residual_store_tb;
         $readmemh(fixture, vectors);
         repeat (3) @(negedge clk);
         rst_n = 1;
-        for (int i = 0; i < 512; i++) begin
-            in_valid = 1;
-            in_row = 9'(address_at(i));
-            {projection_shift, projection_codes, residual_q32} = vectors[in_row][348:0];
-            do @(posedge clk); while (in_ready !== 1'b1);
+        for (int pair_index = 0; pair_index < TOKEN_PAIRS; pair_index++) begin
+            writing = 1;
+            for (int i = 0; i < STRIPS; i++) begin
+                in_valid = 1;
+                in_row = 9'(address_at(i));
+                {projection_shift, projection_codes, residual_q32} = vectors[pair_index*STRIPS + int'(in_row)][348:0];
+                do @(posedge clk); while (in_ready !== 1'b1);
+                @(negedge clk);
+            end
+            in_valid = 0;
+            wait (written == (pair_index+1)*STRIPS && normalized == (pair_index+1)*STRIPS);
             @(negedge clk);
+            writing = 0;
+            for (int row = 0; row < STRIPS; row++) begin
+                read_row = 9'(row);
+                read_valid = 1;
+                @(posedge clk);
+                if (!request_ready || ce_n || !we_n)
+                    $fatal(1, "ATTENTION_RESIDUAL_STORE_READ_REQUEST row=%0d", row);
+                @(negedge clk);
+                read_valid = 0;
+                if (!response_valid || response_data !== vectors[pair_index*STRIPS + row][580:349])
+                    $fatal(1, "ATTENTION_RESIDUAL_STORE_READBACK row=%0d", row);
+                response_ready = 1;
+                @(negedge clk);
+                response_ready = 0;
+            end
         end
-        in_valid = 0;
-        wait (written == 512 && normalized == 512);
-        @(negedge clk);
-        writing = 0;
-        for (int row = 0; row < 512; row++) begin
-            read_row = 9'(row);
-            read_valid = 1;
-            @(posedge clk);
-            if (!request_ready || ce_n || !we_n)
-                $fatal(1, "ATTENTION_RESIDUAL_STORE_READ_REQUEST row=%0d", row);
-            @(negedge clk);
-            read_valid = 0;
-            if (!response_valid || response_data !== vectors[row][580:349])
-                $fatal(1, "ATTENTION_RESIDUAL_STORE_READBACK row=%0d", row);
-            response_ready = 1;
-            @(negedge clk);
-            response_ready = 0;
-        end
-        if (accepted != 512 || simultaneous == 0 || write_stalls == 0 || norm_stalls == 0)
+        if (accepted != TOKEN_PAIRS*STRIPS || simultaneous == 0 || write_stalls == 0 || norm_stalls == 0)
             $fatal(1, "ATTENTION_RESIDUAL_STORE_CENSUS accepted=%0d simultaneous=%0d stalls=%0d,%0d",
                    accepted, simultaneous, write_stalls, norm_stalls);
-        $display("ATTENTION_RESIDUAL_STORE_PASS rows=512 values=4096 macros=4 simultaneous=%0d stalls=%0d,%0d",
-                 simultaneous, write_stalls, norm_stalls);
+        $display("ATTENTION_RESIDUAL_STORE_PASS rows=%0d values=%0d macros=4 simultaneous=%0d stalls=%0d,%0d",
+                 TOKEN_PAIRS*STRIPS, TOKEN_PAIRS*STRIPS*8, simultaneous, write_stalls, norm_stalls);
         $finish;
     end
     always @(negedge clk) cycle++;
-    initial begin #100000; $fatal(1, "ATTENTION_RESIDUAL_STORE_TIMEOUT"); end
+    initial begin #(100000*TOKEN_PAIRS); $fatal(1, "ATTENTION_RESIDUAL_STORE_TIMEOUT"); end
 endmodule

@@ -26,7 +26,69 @@ def metadata(epoch, rank, position, row):
     return word.to_bytes(16, "little")
 
 
-def prepare(output, native):
+def prepare_text(output, positions, dots, codes, residual, bypass, normalization, output_units, capture, inputs, start):
+    queries = [i for i, pos in enumerate(positions) if pos < 5 or pos >= 581]
+    if queries != list(range(5)) + list(range(246, 281)) or [positions[i] for i in queries] != list(range(5)) + list(range(581, 616)):
+        raise ValueError("Unexpected original or compact text token positions")
+    source = residual[queries]
+    if int(source.min()) < -(1 << 34) or int(source.max()) >= 1 << 34:
+        raise ValueError("A trained residual exceeds the signed 35-bit hardware input")
+    physical_unit = capture["residual_scale_power"] - 32
+    shifts = np.asarray(output_units) - physical_unit - 6
+    if shifts.min() < 0 or shifts.max() > 31:
+        raise ValueError("A projection shift exceeds the five-bit precision adder input")
+    projected = codes[queries].astype(np.int64) << np.repeat(shifts + 6, 64)
+    summed = source + projected
+    np.testing.assert_array_equal(rounded(summed, 6, 29), bypass[queries])
+    np.testing.assert_array_equal(rounded(summed, 19, 16), normalization[queries])
+
+    # Measure the consequence of applying the image row's 32-bit recoding
+    # before addition. The native text path consumes the original 35 bits.
+    changed = dict(source_lanes=0, bypass_lanes=0, normalization_lanes=0)
+    for row, raw in enumerate(source):
+        narrow = recode(raw.tolist(), physical_unit)
+        unit_delta = narrow["selected_unit"] - physical_unit
+        encoded = np.array(narrow["codes"], dtype=np.int64)
+        decoded = encoded << unit_delta if unit_delta >= 0 else encoded >> -unit_delta
+        narrow_sum = decoded + projected[row]
+        changed["source_lanes"] += int(np.count_nonzero(decoded != raw))
+        changed["bypass_lanes"] += int(np.count_nonzero(rounded(narrow_sum, 6, 29) != bypass[queries[row]]))
+        changed["normalization_lanes"] += int(np.count_nonzero(rounded(narrow_sum, 19, 16) != normalization[queries[row]]))
+
+    arrays = {"source_residual_s35": source.astype("<i8"), "expected_O_raw": dots[queries],
+              "expected_O_codes": codes[queries], "expected_sum": summed.astype("<i8"),
+              "expected_bypass": bypass[queries], "expected_normalization": normalization[queries]}
+    output.mkdir(parents=True, exist_ok=False)
+    hashes = {}
+    for name, values in arrays.items():
+        path = output / (name + ".bin")
+        data = values.tobytes()
+        path.write_bytes(data)
+        hashes[path.name] = closed(path, hashlib.sha256(data).hexdigest())[1]["sha256"]
+    # The existing precision/store testbench accepts eight lanes per vector.
+    def pack(lanes, width):
+        mask = (1 << width) - 1
+        return sum((int(x) & mask) << (lane * width) for lane, x in enumerate(lanes))
+
+    path = output / "vectors.hex"
+    with path.open("x") as stream:
+        for row, query in enumerate(queries):
+            for first in range(0, HIDDEN, 8):
+                strip = slice(first, first+8)
+                vector = (pack(normalization[query, strip], 16) << 581 |
+                          pack(bypass[query, strip], 29) << 349 | int(shifts[first // 64]) << 344 |
+                          pack(codes[query, strip], 8) << 280 | pack(source[row, strip], 35))
+                stream.write(f"{vector:0178x}\n")
+    hashes[path.name] = closed(path)[1]["sha256"]
+    result = dict(layer=19, question_id=capture["questionId"], image_id=capture["imageId"],
+                  rows=[dict(query=q, position=positions[q]) for q in queries], residual_physical_unit=physical_unit,
+                  projection_shifts=shifts.tolist(), exact_lanes=int(summed.size), narrow_recode_differences=changed,
+                  checked_projection_dots=int(dots.size), inputs=inputs, sha256=hashes,
+                  hardware_verified=False, wall_seconds=time.monotonic()-start)
+    (output / "reference.json").write_text(json.dumps(result, indent=2) + "\n")
+
+
+def prepare(output, native, text_rows=False):
     start = time.monotonic()
     inputs = {}
 
@@ -82,6 +144,9 @@ def prepare(output, native):
     residual = trained("residual_q32", "<i8", (TOKENS, HIDDEN))
     bypass = trained("residual_q26", "<i4", residual.shape)
     normalization = trained("normalization_q13", "<i2", residual.shape)
+    if text_rows:
+        prepare_text(output, positions, dots, codes, residual, bypass, normalization, output_units, capture, inputs, start)
+        return
     unit_q32 = capture["residual_scale_power"] - 32
     groups = np.repeat(output_units, 64).tolist()
     records, blobs = [], {}
@@ -150,7 +215,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--native-codes", type=Path, required=True)
+    parser.add_argument("--text", action="store_true", help="Prepare the signed 35-bit residual inputs and expected outputs for the text prefix and suffix")
     args = parser.parse_args()
     if not args.output.resolve().is_relative_to(ROOT / ".cache") or args.output.exists():
         parser.error("Select a fresh output directory inside the project cache")
-    prepare(args.output.resolve(), args.native_codes.resolve(strict=True))
+    prepare(args.output.resolve(), args.native_codes.resolve(strict=True), args.text)
