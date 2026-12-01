@@ -31,10 +31,62 @@ module tri_oracle_retained_row_sizes (
     output logic [15:0] size_rsp_epoch, size_rsp_query, output logic [10:0] size_rsp_position,
     output logic [9:0] size_rsp_slot, size_rsp_size
 );
+    wire count_idle, position_ready, position_valid, position_error;
+    wire position_cfg_ready, position_req_ready;
+    wire [10:0] position;
+    logic [9:0] image_start;
+    assign cfg_ready = count_idle && position_cfg_ready;
+    assign prepare_ready = count_idle && !cfg_valid && position_req_ready;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) image_start <= 0;
+        else if (cfg_valid && cfg_ready) image_start <= cfg_image_start;
+    end
+    tri_oracle_retained_position_map positions (
+        .clk(clk),.rst_n(rst_n),.cfg_tag(cfg_tag),.cfg_generation(cfg_generation),
+        .cfg_layer(cfg_layer),.cfg_epoch(cfg_epoch),.cfg_frame_tokens(cfg_frame_tokens),
+        .cfg_image_start(cfg_image_start),.map_valid(map_valid),.map_ready(map_ready),
+        .map_index(map_index),.map_origin(map_origin),.map_last(map_last),.frame_valid(frame_valid),.map_error(map_error),
+        .cfg_valid(cfg_valid && count_idle),.cfg_ready(position_cfg_ready),
+        .req_valid(prepare_valid && prepare_ready),.req_ready(position_req_ready),
+        .req_tag(prepare_tag),.req_generation(prepare_generation),.req_layer(prepare_layer),.req_epoch(prepare_epoch),
+        .req_rank(prepare_query),.rsp_valid(position_valid),.rsp_ready(position_ready),.rsp_error(position_error),
+        .rsp_tag(),.rsp_generation(),.rsp_layer(),.rsp_epoch(),.rsp_rank(),.rsp_position(position)
+    );
+    tri_oracle_resolved_row_sizes lookup (
+        .begin_row(prepare_valid && prepare_ready), .idle(count_idle),
+        .row_image_start(image_start), .*
+    );
+endmodule
+
+// Retain one causal row's size counts after the physical aggregator query.
+// A position-map response or an authenticated PRE descriptor supplies position.
+module tri_oracle_resolved_row_sizes (
+    input wire logic clk, rst_n, begin_row,
+    output wire logic idle,
+    input wire logic [9:0] row_image_start,
+    input wire logic [31:0] prepare_tag, prepare_generation,
+    input wire logic [4:0] prepare_layer,
+    input wire logic [15:0] prepare_epoch, prepare_query,
+    input wire logic position_valid, position_error,
+    input wire logic [10:0] position, output wire logic position_ready,
+    output wire logic prepared, prepared_error, output logic [10:0] prepared_position,
+    input wire logic release_valid, output wire logic release_ready,
+    output wire logic native_query_valid, input wire logic native_query_ready,
+    output wire logic [9:0] native_query_position,
+    input wire logic native_size_valid, output wire logic native_size_ready,
+    input wire logic [9:0] native_size_count, input wire logic native_size_last, native_error,
+    input wire logic size_req_valid, output wire logic size_req_ready,
+    input wire logic [31:0] size_req_tag, size_req_generation, input wire logic [4:0] size_req_layer,
+    input wire logic [15:0] size_req_epoch, size_req_query, input wire logic [10:0] size_req_position,
+    input wire logic [9:0] size_req_slot,
+    output logic size_rsp_valid, input wire logic size_rsp_ready, output logic size_rsp_error,
+    output logic [31:0] size_rsp_tag, size_rsp_generation, output logic [4:0] size_rsp_layer,
+    output logic [15:0] size_rsp_epoch, size_rsp_query, output logic [10:0] size_rsp_position,
+    output logic [9:0] size_rsp_slot, size_rsp_size
+);
     typedef enum logic [2:0] {Idle, Resolve, QueryBanks, Collect, Serve, Failed} state_t;
     state_t state;
-    logic position_cfg_ready, position_req_ready, position_valid, position_error;
-    logic [10:0] position, image_end, expected_roots, collected, mass;
+    logic [10:0] image_end, expected_roots, collected, mass;
     logic [11:0] next_mass;
     logic [9:0] image_start, prefix_position;
     logic [15:0] rank, epoch;
@@ -43,8 +95,8 @@ module tri_oracle_retained_row_sizes (
     logic [9:0] counts[576];
     logic failed_count, bad_count, bad_lookup;
     logic [10:0] relative_slot;
-    assign cfg_ready = state == Idle && position_cfg_ready;
-    assign prepare_ready = state == Idle && !cfg_valid && position_req_ready;
+    assign idle = state == Idle;
+    assign position_ready = state == Resolve;
     assign native_query_valid = state == QueryBanks && !native_error;
     assign native_query_position = prefix_position;
     assign native_size_ready = state == Collect;
@@ -69,17 +121,6 @@ module tri_oracle_retained_row_sizes (
                         size_req_query,size_req_position})) bad_lookup = 1;
         // synthesis translate_on
     end
-    tri_oracle_retained_position_map positions (
-        .clk(clk),.rst_n(rst_n),.cfg_tag(cfg_tag),.cfg_generation(cfg_generation),
-        .cfg_layer(cfg_layer),.cfg_epoch(cfg_epoch),.cfg_frame_tokens(cfg_frame_tokens),
-        .cfg_image_start(cfg_image_start),.map_valid(map_valid),.map_ready(map_ready),
-        .map_index(map_index),.map_origin(map_origin),.map_last(map_last),.frame_valid(frame_valid),.map_error(map_error),
-        .cfg_valid(cfg_valid && state==Idle),.cfg_ready(position_cfg_ready),
-        .req_valid(prepare_valid && prepare_ready),.req_ready(position_req_ready),
-        .req_tag(prepare_tag),.req_generation(prepare_generation),.req_layer(prepare_layer),.req_epoch(prepare_epoch),
-        .req_rank(prepare_query),.rsp_valid(position_valid),.rsp_ready(state==Resolve),.rsp_error(position_error),
-        .rsp_tag(),.rsp_generation(),.rsp_layer(),.rsp_epoch(),.rsp_rank(),.rsp_position(position)
-    );
     // Entries from an earlier query are unreachable. A new row publishes only
     // after the expected number of positive counts and their prefix sum match.
     always_ff @(posedge clk)
@@ -98,8 +139,8 @@ module tri_oracle_retained_row_sizes (
             if (size_rsp_valid && size_rsp_ready) size_rsp_valid<=0;
             case (state)
                 Idle: begin
-                    if (cfg_valid && cfg_ready) image_start<=cfg_image_start;
-                    if (prepare_valid && prepare_ready) begin
+                    if (begin_row) begin
+                        image_start<=row_image_start;
                         rank<=prepare_query; tag<=prepare_tag; generation<=prepare_generation;
                         layer<=prepare_layer; epoch<=prepare_epoch; prepared_position<=0;
                         expected_roots<=0; collected<=0; mass<=0; failed_count<=0; state<=Resolve;
