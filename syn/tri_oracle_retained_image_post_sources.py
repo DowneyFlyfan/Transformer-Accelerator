@@ -11,6 +11,11 @@ def image_post_sources():
     files = (
         "attention_post/tri_oracle_spool_output_projection_v1.sv",
         "retained_frame_ff/raw32_residual_packages_v1.sv",
+        "tri_oracle_attention_residual_precision.sv",
+        "tri_oracle_attention_residual_store.sv",
+        "tri_oracle_residual_replay_row.sv",
+        "tri_oracle_residual_external_writer.sv",
+        "attention_post/tri_oracle_text_residual_publisher_v1.sv",
         "attention_post/tri_oracle_attention_raw_row_publisher_v1.sv",
         "attention_post/tri_oracle_attention_output_row_v1.sv",
         "attention_post/tri_oracle_retained_frame_output.sv",
