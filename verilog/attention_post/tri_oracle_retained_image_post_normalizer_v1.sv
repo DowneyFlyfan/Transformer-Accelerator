@@ -1,0 +1,464 @@
+`timescale 1ns/1ps
+`default_nettype none
+
+package tri_oracle_image_post_types_v1;
+    typedef struct packed {
+        logic [31:0] attention_tag,generation,target_tag_base,streaming;
+        logic [223:0] score_shifts;
+        logic [35:0] value_exponents;
+        logic [287:0] weight_units,output_units;
+        logic [63:0] spool_base,code_base,o_weight_base,o_weight_bytes,o_base,o_bytes;
+        logic [63:0] raw_base,raw_bytes,metadata_base,metadata_bytes;
+        logic [63:0] target_raw_base,target_raw_bytes,target_metadata_base,target_metadata_bytes;
+        logic [63:0] gamma_base,gamma_bytes,feature_base,feature_bytes;
+        logic signed [7:0] gamma_exponent;
+        logic [127:0] bundle_id;
+    } descriptor_t;
+endpackage
+
+// One actual PRE image compactor, retained attention controller, and POST
+// normalizer. PRE descriptors select each surviving image row. Both normalizer
+// phases share one raw row source and physical store. Image publication is
+// independent of text completion; mixed prompts retain their QKV lease.
+// The memory system must alias the vector, scalar and tensor operand ports at
+// equal byte addresses. PRE writes the retained image slice of the prompt;
+// the caller provides the adjacent normalized text rows and the compact RAW
+// residual allocation. POST gamma and output allocations must be independent
+// of every other live allocation across clients.
+module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEADS=1) (
+    input wire logic clk,rst_n,cancel,
+    input wire logic image_cfg_valid,output wire logic image_cfg_ready,
+    input wire tri_oracle_image_post_types_v1::descriptor_t image_cfg,
+    output logic [10:0] text_rows_pending,
+    input wire tri_oracle_next_c_types_v1::request_t next_c_request,
+    output wire tri_oracle_next_c_types_v1::response_t next_c_response,
+    input wire logic cfg_valid,output wire logic cfg_ready,
+    input wire logic [10:0] cfg_frame_tokens,
+    input wire logic [31:0] cfg_tag,cfg_generation,input wire logic [4:0] cfg_layer,cfg_tokens,
+    input wire logic [15:0] cfg_epoch,input wire logic [9:0] cfg_slot,
+    input wire logic [63:0] cfg_weight_base,cfg_weight_bytes,cfg_cache_base,cfg_cache_bytes,
+    input wire logic [239:0] cfg_shifts,input wire logic [95:0] cfg_shift_biases,input wire logic [359:0] cfg_head_units,
+    input wire logic angle_valid,angle_last,output wire logic angle_ready,input wire logic [511:0] angle_cos,angle_sin,
+    output wire logic operand_req_valid,input wire logic operand_req_ready,
+    output wire logic [63:0] operand_req_address,output wire logic [4:0] operand_req_length,
+    input wire logic operand_rsp_valid,operand_rsp_last,operand_rsp_error,input wire logic [63:0] operand_rsp_data,output wire logic operand_rsp_ready,
+
+    output wire logic cache_write_valid,input wire logic cache_write_ready,
+    output wire logic [63:0] cache_write_address,output wire logic [511:0] cache_write_data,output wire logic [4:0] cache_write_length,
+    input wire logic cache_write_rsp_valid,cache_write_rsp_error,output wire logic cache_write_rsp_ready,
+    output wire logic memory_read_valid,input wire logic memory_read_ready,
+    output wire logic [63:0] memory_read_address,output wire logic [4:0] memory_read_length,
+    input wire logic memory_rsp_valid,memory_rsp_last,memory_rsp_error,input wire logic [63:0] memory_rsp_data,output wire logic memory_rsp_ready,
+
+    output wire logic batch_done_valid,batch_done_error,input wire logic batch_done_ready,
+    output wire logic [31:0] batch_done_tag,batch_done_generation,
+    output wire logic committed_valid,output wire logic [9:0] committed_first_slot,output wire logic [10:0] committed_tokens,
+    output wire logic frame_ready,projection_owned,reset_required,
+    output wire tri_oracle_fabric_owner_types::request_t fabric_request,
+    input wire tri_oracle_fabric_owner_types::response_t fabric_response,
+    output wire tri_oracle_wac_softmax_types::request_t softmax_request,
+    input wire tri_oracle_wac_softmax_types::response_t softmax_response,
+    output wire logic wr_req_valid,input wire logic wr_req_ready,output wire logic [63:0] wr_address,output wire logic [4:0] wr_length,
+    output wire logic wr_data_valid,input wire logic wr_data_ready,output wire logic [63:0] wr_data,
+    output wire logic wr_last,wr_rsp_ready,input wire logic wr_rsp_valid,wr_error,
+    output wire logic rd_req_valid,input wire logic rd_req_ready,output wire logic [63:0] rd_address,output wire logic [4:0] rd_length,
+    input wire logic rd_rsp_valid,output wire logic rd_rsp_ready,input wire logic [63:0] rd_data,input wire logic rd_last,rd_error,
+    input wire logic [1023:0] cfg_head_alphas,
+    output wire logic classifier_rst_n,output wire logic [399:0] head_request,input wire logic [72:0] head_response,
+
+    input logic pre_cfg_valid,
+    output logic pre_cfg_ready,
+    input logic pre_cfg_new_image,
+    input logic [11:0] pre_cfg_minimum_matches,
+    input logic [31:0] pre_cfg_tag_base,
+    input logic [4:0] pre_cfg_layer,
+    input logic [15:0] pre_cfg_epoch,
+    input logic [9:0] pre_cfg_image_start,
+    input logic [9:0] pre_cfg_input_rows,
+    input logic [63:0] pre_cfg_raw_frame_base,
+    input logic [63:0] pre_cfg_raw_frame_bytes,
+    input logic [63:0] pre_cfg_metadata_base,
+    input logic [63:0] pre_cfg_metadata_bytes,
+    input logic [63:0] pre_cfg_gamma_base,
+    input logic [63:0] pre_cfg_gamma_bytes,
+    input logic [63:0] pre_cfg_compact_output_base,
+    input logic signed [7:0] pre_cfg_gamma_exponent,
+    output logic store_acquire_valid,
+    output logic store_release_valid,
+    output logic store_req_valid,
+    output logic store_req_write,
+    output logic store_rsp_ready,
+    input logic store_acquire_ready,
+    input logic store_release_ready,
+    input logic store_context_owned,
+    input logic store_req_ready,
+    input logic store_rsp_valid,
+    input logic store_rsp_error,
+    output logic [9:0] store_req_word,
+    output logic [63:0] store_req_data,
+    input logic [63:0] store_rsp_data,
+    input logic next_req_valid,
+    input logic next_req_write,
+    input logic next_rsp_ready,
+    input logic next_release_valid,
+    output logic next_req_ready,
+    output logic next_rsp_valid,
+    output logic next_rsp_error,
+    output logic next_release_ready,
+    input logic [9:0] next_req_word,
+    input logic [63:0] next_req_data,
+    output logic [63:0] next_rsp_data,
+    output logic vector_req_valid,
+    output logic vector_rsp_ready,
+    input logic vector_req_ready,
+    input logic vector_rsp_valid,
+    input logic vector_rsp_error,
+    output logic [63:0] vector_req_address,
+    output logic [511:0] vector_req_data,
+    output logic pre_done_valid,
+    output logic pre_done_error,
+    output logic epoch_fault,
+    output logic frame_protect,
+    output logic metadata_needs_rebuild,
+    output logic normalizer_port_idle,
+    output wire logic idle,
+    input logic pre_done_ready,
+    input logic metadata_rebuilt,
+    output logic [31:0] pre_done_tag_base,
+    output logic [4:0] pre_done_layer,
+    output logic [15:0] pre_done_epoch,
+    output logic [9:0] pre_done_input_count,
+    output logic [9:0] pre_done_kept_count,
+    output tri_oracle_merge_range_types::request_t fabric_merge_request,
+    input tri_oracle_merge_range_types::response_t fabric_merge_response,
+    output logic [2047:0] fabric_sign_data,
+    output tri_oracle_token_size_types::request_t fabric_size_request,
+    input tri_oracle_token_size_types::response_t fabric_size_response,
+    input logic [9:0] fabric_size_out_origin,
+    input tri_oracle_token_size_types::request_t next_size_request,
+    output tri_oracle_token_size_types::response_t next_size_response,
+    output logic [9:0] next_size_out_origin,
+    output logic post_done_valid,
+    input logic post_done_ready,
+    output logic post_done_error,
+    output logic post_epoch_fault,
+    output logic post_active,
+    output logic [31:0] post_done_tag_base,
+    output logic [4:0] post_done_layer,
+    output logic [15:0] post_done_epoch,
+    output logic [9:0] post_done_count,
+    output logic [63:0] post_done_code_base,
+    output logic [63:0] post_done_feature_base,
+    output logic [127:0] post_done_bundle_id,
+    output logic feature_req_valid,
+    input logic feature_req_ready,
+    output logic [63:0] feature_req_address,
+    output logic [4:0] feature_req_length,
+    output logic feature_data_valid,
+    input logic feature_data_ready,
+    output logic feature_data_last,
+    output logic [63:0] feature_data,
+    output logic [7:0] feature_strobe,
+    input logic feature_rsp_valid,
+    output logic feature_rsp_ready,
+    input logic feature_rsp_error
+
+);
+    typedef enum logic [3:0] {AwaitPre, Pre, Prepare, DescriptorOffer, DescriptorWait,
+        SizeWalk, RowOffer, RowWait, PostOffer, Normalize, Consumers, Retire, WaitRetire, MixedRetained} phase_t;
+    phase_t phase;
+    tri_oracle_image_post_types_v1::descriptor_t saved;
+    tri_oracle_attention_raw_row_types_v1::job_t row_post_job;
+    logic failed,scalar_rows,new_image,descriptor_bad,row_bad,frame_reset;
+    logic pre_ready,qkv_ready,post_cfg_ready,retire_ready,row_ready,row_cfg_error,post_owned;
+    logic [4:0] layer;
+    logic [15:0] epoch;
+    logic [31:0] pre_tag;
+    logic [63:0] compact_base,cache_base,cache_bytes,model_base,model_bytes;
+    logic [9:0] image_start,input_rows,kept,rank,root,previous_pre_rank;
+    logic [64:0] activation_address,activation_bytes,activation_last;
+    logic [32:0] descriptor_delta;
+    logic [10:0] image_end,original_position;
+    logic [15:0] compact_query;
+    logic valid_batch,valid_image,unknown_image;
+    logic row_done_valid,row_done_error,metadata_ack;
+    logic [31:0] row_done_tag;
+    logic [15:0] row_done_query,row_done_epoch;
+    logic [9:0] row_done_rank,row_done_root;
+    logic [8:0] raw_acks;
+    logic [63:0] raw_address,metadata_address;
+    logic desc_req_ready,desc_rsp_valid,desc_rsp_error,normal_release_ready;
+    logic [63:0] desc_rsp_data;
+    logic frame_read,frame_read_ready,norm_read,norm_read_ready;
+    logic [63:0] frame_address,norm_address;
+    logic [4:0] frame_length,norm_length;
+    logic downstream,normalizer_idle,batch_inflight;
+    logic size_req_valid,size_req_ready,size_rsp_valid,size_rsp_ready,size_rsp_error;
+    logic [31:0] size_req_tag,size_req_generation,size_rsp_tag,size_rsp_generation;
+    logic [4:0] size_req_layer,size_rsp_layer;
+    logic [15:0] size_req_query,size_req_epoch,size_rsp_query,size_rsp_epoch;
+    logic [10:0] size_req_position,size_rsp_position,size_position;
+    logic [9:0] size_req_slot,size_rsp_slot,size_rsp_size;
+    logic sizes_idle,sizes_prepared,sizes_error,sizes_release_ready,query_banks,accept_count;
+    logic [9:0] bank_position,bank_origin,previous_bank_origin;
+    logic origin_seen,origin_bad;
+    tri_oracle_token_size_types::request_t size_port_request;
+    tri_oracle_token_size_types::response_t size_port_response;
+    wire stop_new=failed || cancel || frame_reset || epoch_fault;
+    assign reset_required=failed || frame_reset || epoch_fault;
+    assign pre_cfg_ready=phase==AwaitPre && !stop_new && pre_ready;
+    assign cfg_ready=phase==Prepare && !stop_new && qkv_ready;
+    assign image_cfg_ready=phase==Prepare && !stop_new && frame_ready && post_cfg_ready;
+    assign idle=phase==AwaitPre && normalizer_idle && !stop_new;
+    assign image_end=11'(image_start)+11'(kept);
+    assign compact_query=16'(image_start)+16'(rank);
+    assign original_position=11'(image_start)+11'(root);
+    assign activation_address={1'b0,compact_base}-(65'(image_start)<<11)+(65'(cfg_slot)<<11);
+    assign activation_bytes=65'(cfg_tokens)<<11;
+    assign activation_last=activation_address+activation_bytes-1'b1;
+    assign valid_batch=cfg_epoch==epoch && cfg_layer==layer &&
+        {1'b0,compact_base}>=(65'(image_start)<<11) && !activation_address[64] && !activation_last[64];
+
+    function automatic logic disjoint(input logic [63:0] a,an,b,bn);
+        logic [64:0] ae,be;
+        ae={1'b0,a}+{1'b0,an}-1'b1;
+        be={1'b0,b}+{1'b0,bn}-1'b1;
+        return an!=0 && bn!=0 && !ae[64] && !be[64] && (ae<{1'b0,b} || be<{1'b0,a});
+    endfunction
+    always_comb begin
+        unknown_image=0;
+        // synthesis translate_off
+        unknown_image=$isunknown(image_cfg);
+        // synthesis translate_on
+        valid_image=!unknown_image && committed_first_slot==0 && image_end<=committed_tokens &&
+            kept!=0 && kept<=576 && image_cfg.attention_tag==batch_done_tag &&
+            image_cfg.generation==batch_done_generation &&
+            // POST still needs gamma after each scalar writer runs.
+            image_cfg.gamma_bytes==6144 && image_cfg.gamma_base[2:0]==0 &&
+            disjoint(image_cfg.spool_base,8448,image_cfg.gamma_base,image_cfg.gamma_bytes) &&
+            disjoint(image_cfg.code_base,2048,image_cfg.gamma_base,image_cfg.gamma_bytes) &&
+            disjoint(image_cfg.o_base,image_cfg.o_bytes,image_cfg.gamma_base,image_cfg.gamma_bytes) &&
+            disjoint(image_cfg.target_raw_base,image_cfg.target_raw_bytes,image_cfg.gamma_base,image_cfg.gamma_bytes) &&
+            disjoint(image_cfg.target_metadata_base,image_cfg.target_metadata_bytes,image_cfg.gamma_base,image_cfg.gamma_bytes) &&
+            // The frame cache survives POST normalization for unprocessed text.
+            disjoint(compact_base,64'(kept)<<11,cache_base,cache_bytes) &&
+            disjoint(image_cfg.feature_base,image_cfg.feature_bytes,cache_base,cache_bytes) &&
+            disjoint(compact_base,64'(kept)<<11,model_base,model_bytes) &&
+            disjoint(image_cfg.feature_base,image_cfg.feature_bytes,model_base,model_bytes) &&
+            disjoint(compact_base,64'(kept)<<11,image_cfg.o_weight_base,image_cfg.o_weight_bytes) &&
+            disjoint(image_cfg.feature_base,image_cfg.feature_bytes,image_cfg.o_weight_base,image_cfg.o_weight_bytes);
+        row_post_job='0;
+        row_post_job.image_start=image_start; row_post_job.row_count=kept;
+        row_post_job.target_epoch=epoch; row_post_job.target_tag_base=saved.target_tag_base;
+        row_post_job.raw_base=saved.raw_base; row_post_job.raw_bytes=saved.raw_bytes;
+        row_post_job.metadata_base=saved.metadata_base; row_post_job.metadata_bytes=saved.metadata_bytes;
+        row_post_job.target_raw_base=saved.target_raw_base; row_post_job.target_raw_bytes=saved.target_raw_bytes;
+        row_post_job.target_metadata_base=saved.target_metadata_base; row_post_job.target_metadata_bytes=saved.target_metadata_bytes;
+        row_post_job.O_base=saved.o_base; row_post_job.O_bytes=saved.o_bytes;
+    end
+
+    always_ff @(posedge clk) begin
+        if(cfg_valid && cfg_ready && valid_batch && !committed_valid) begin
+            cache_base<=cfg_cache_base; cache_bytes<=cfg_cache_bytes;
+            model_base<=cfg_weight_base; model_bytes<=cfg_weight_bytes;
+        end
+    end
+    always_ff @(posedge clk or negedge rst_n) begin
+        if(!rst_n) batch_inflight<=0;
+        else if(cfg_valid && cfg_ready && valid_batch) batch_inflight<=1;
+        else if(batch_done_valid && batch_done_ready) batch_inflight<=0;
+    end
+
+    // Read the retained descriptor from the very store that POST later consumes.
+    // The low tag identifies the PRE input rank. A merge may change that rank
+    // and original root independently; neither may be replaced with the output rank.
+    assign descriptor_delta={1'b0,desc_rsp_data[31:0]}-{1'b0,pre_tag};
+    always_comb begin
+        descriptor_bad=desc_rsp_error || desc_rsp_data[63:61]!=3'b010 ||
+            desc_rsp_data[51:42]!=rank || desc_rsp_data[41:32]>=576 ||
+            descriptor_delta[32] || descriptor_delta>=33'(input_rows) ||
+            (new_image && descriptor_delta!=33'(desc_rsp_data[41:32])) ||
+            (rank!=0 && (desc_rsp_data[41:32]<=root || descriptor_delta<=33'(previous_pre_rank))) ||
+            11'(image_start)+11'(desc_rsp_data[41:32])>1023;
+        row_bad=row_done_error || !post_owned || raw_acks!=128 || !metadata_ack ||
+            row_done_tag!=saved.target_tag_base+32'(rank) || row_done_epoch!=epoch ||
+            row_done_query!=compact_query || row_done_rank!=rank || row_done_root!=root ||
+            raw_address!=saved.target_raw_base+(64'(compact_query)<<13) ||
+            metadata_address!=saved.target_metadata_base+(64'(rank)<<4);
+        // synthesis translate_off
+        if($isunknown({desc_rsp_data,desc_rsp_error})) descriptor_bad=1;
+        if($isunknown({row_done_error,post_owned,raw_acks,metadata_ack,row_done_tag,row_done_epoch,
+                       row_done_query,row_done_rank,row_done_root,raw_address,metadata_address})) row_bad=1;
+        // synthesis translate_on
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if(!rst_n) begin
+            phase<=AwaitPre; failed<=0; scalar_rows<=0; text_rows_pending<=0;
+            rank<=0; root<=0; previous_pre_rank<=0; image_start<=0; input_rows<=0; kept<=0;
+            new_image<=0; layer<=0; epoch<=0; pre_tag<=0; compact_base<=0; saved<='0;
+        end else begin
+            if(phase!=AwaitPre && (cancel || epoch_fault || frame_reset)) failed<=1;
+            if(!stop_new) case(phase)
+                AwaitPre: if(pre_cfg_valid && pre_cfg_ready) begin
+                    pre_tag<=pre_cfg_tag_base; layer<=pre_cfg_layer; epoch<=pre_cfg_epoch;
+                    new_image<=pre_cfg_new_image; image_start<=pre_cfg_image_start;
+                    input_rows<=pre_cfg_input_rows; compact_base<=pre_cfg_compact_output_base;
+                    text_rows_pending<=0; phase<=Pre;
+                end
+                Pre: if(pre_done_valid && pre_done_ready) begin
+                    if(pre_done_error || pre_done_tag_base!=pre_tag || pre_done_layer!=layer ||
+                        pre_done_epoch!=epoch || pre_done_input_count!=input_rows ||
+                        pre_done_kept_count==0 || pre_done_kept_count>input_rows) failed<=1;
+                    else begin kept<=pre_done_kept_count; phase<=Prepare; end
+                end
+                Prepare: if(cfg_valid && cfg_ready && !valid_batch) failed<=1;
+                    else if(image_cfg_valid && image_cfg_ready) begin
+                        if(!valid_image) failed<=1;
+                        else begin
+                            saved<=image_cfg; rank<=0; root<=0; previous_pre_rank<=0;
+                            text_rows_pending<=committed_tokens-11'(kept);
+                            scalar_rows<=1; phase<=DescriptorOffer;
+                        end
+                    end
+                DescriptorOffer: if(desc_req_ready) phase<=DescriptorWait;
+                DescriptorWait: if(desc_rsp_valid) begin
+                    if(descriptor_bad || !sizes_idle) failed<=1;
+                    else begin root<=desc_rsp_data[41:32]; previous_pre_rank<=descriptor_delta[9:0]; phase<=SizeWalk; end
+                end
+                SizeWalk: if(sizes_prepared) begin
+                    if(sizes_error || origin_bad || !origin_seen || size_position!=original_position) failed<=1;
+                    else phase<=RowOffer;
+                end
+                RowOffer: if(row_ready) phase<=RowWait;
+                RowWait: if(row_done_valid) begin
+                    if(row_bad || !sizes_release_ready) failed<=1;
+                    else if(rank+1'b1==kept) begin scalar_rows<=0; phase<=PostOffer; end
+                    else begin rank<=rank+1'b1; phase<=DescriptorOffer; end
+                end
+                PostOffer: if(post_cfg_ready) phase<=Normalize;
+                Normalize: if(post_done_valid && post_done_ready) begin
+                    if(post_done_error || post_done_tag_base!=saved.target_tag_base ||
+                        post_done_layer!=layer || post_done_epoch!=epoch || post_done_count!=kept ||
+                        post_done_code_base!=compact_base || post_done_feature_base!=saved.feature_base ||
+                        post_done_bundle_id!=saved.bundle_id) failed<=1;
+                    else phase<=Consumers;
+                end
+                Consumers: if(store_release_valid && store_release_ready)
+                    phase<=text_rows_pending==0 ? Retire : MixedRetained;
+                Retire: if(retire_ready) phase<=WaitRetire;
+                WaitRetire: if(!committed_valid && qkv_ready) phase<=AwaitPre;
+                default: ;
+            endcase
+        end
+    end
+
+    // PRE retains its five physical size banks while the image rows execute.
+    // Its authenticated descriptor supplies both compact rank and original position.
+    // Only the subsequent consumer can issue external size queries on this lease.
+    always_comb begin
+        size_port_request='0;
+        if (downstream) size_port_request=next_size_request;
+        else if (phase==SizeWalk) begin
+            size_port_request.query_valid=query_banks;
+            size_port_request.query_position=bank_position;
+            size_port_request.out_ready=accept_count;
+        end
+    end
+    assign next_size_response=downstream ? size_port_response : '0;
+    assign next_size_out_origin=downstream ? bank_origin : '0;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if(!rst_n) begin
+            origin_seen<=0; origin_bad<=0; previous_bank_origin<=0;
+        end else if (phase==DescriptorWait && desc_rsp_valid) begin
+            origin_seen<=0; origin_bad<=0; previous_bank_origin<=0;
+        end else if (phase==SizeWalk && size_port_response.out_valid && accept_count) begin
+            if ((origin_seen && bank_origin<=previous_bank_origin) || bank_origin>root ||
+                (size_port_response.out_last && bank_origin!=root)) origin_bad<=1;
+            // synthesis translate_off
+            if ($isunknown(bank_origin)) origin_bad<=1;
+            // synthesis translate_on
+            origin_seen<=1; previous_bank_origin<=bank_origin;
+        end
+    end
+    tri_oracle_resolved_row_sizes row_sizes (
+        .clk,.rst_n,.idle(sizes_idle),.row_image_start(image_start),
+        .begin_row(phase==DescriptorWait && desc_rsp_valid && !descriptor_bad && !stop_new),
+        .prepare_tag(saved.attention_tag),.prepare_generation(saved.generation),
+        .prepare_layer(layer),.prepare_epoch(epoch),.prepare_query(compact_query),
+        .position_valid(phase==SizeWalk),.position_ready(),.position(original_position),.position_error(1'b0),
+        .prepared(sizes_prepared),.prepared_error(sizes_error),.prepared_position(size_position),
+        .release_valid(phase==RowWait && row_done_valid),.release_ready(sizes_release_ready),
+        .native_query_valid(query_banks),.native_query_ready(size_port_response.query_ready),
+        .native_query_position(bank_position),.native_size_valid(size_port_response.out_valid),
+        .native_size_ready(accept_count),.native_size_count(size_port_response.out_count),
+        .native_size_last(size_port_response.out_last),.native_error(size_port_response.error),.*
+    );
+
+    // The normalizer grants PRE admission to POST only with its row source
+    // retired and the physical buses quiet. The final row Done is itself
+    // after the scalar metadata response. These are the mux transfer points.
+    assign rd_req_valid=scalar_rows ? frame_read : norm_read;
+    assign rd_rsp_ready=scalar_rows ? frame_read_ready : norm_read_ready;
+    assign rd_address=scalar_rows ? frame_address : norm_address;
+    assign rd_length=scalar_rows ? frame_length : norm_length;
+
+    tri_oracle_retained_frame_output #(.PREDICT_HEADS(PREDICT_HEADS)) attention (
+        .cfg_valid(cfg_valid && phase==Prepare && !stop_new && valid_batch),.cfg_ready(qkv_ready),
+        .cfg_activation_base(activation_address[63:0]),.cfg_activation_bytes(activation_bytes[63:0]),
+        // Cancelling an idle, already-published row can retire the QKV frame.
+        // Only interrupt an incumbent operation; the upper fault latch fences
+        // all new commands and later text still owns a committed cache.
+        .cancel((cancel || failed) && (batch_inflight || (phase==RowWait && !row_done_valid && !failed))),
+        .reset_required(frame_reset),.retire_request(phase==Retire),.retire_request_ready(retire_ready),
+        .row_valid(phase==RowOffer && row_ready && !stop_new),.row_ready,.row_cfg_error,
+        .row_tag(saved.attention_tag),.row_generation(saved.generation),.row_epoch(epoch),.row_layer(layer),
+        .row_query(compact_query),.row_query_position(original_position),.row_streaming(saved.streaming),
+        .row_spool_base(saved.spool_base),.row_code_base(saved.code_base),.row_score_shifts(saved.score_shifts),
+        .row_value_exponents(saved.value_exponents),.row_weight_units(saved.weight_units),.row_output_units(saved.output_units),
+        .row_post_job,.row_o_weight_base(saved.o_weight_base),.row_o_weight_bytes(saved.o_weight_bytes),
+        .row_done_valid,.row_done_ready(phase==RowWait),.row_done_tag,.row_done_query,.row_done_epoch,.row_done_error,
+        .all_contexts_collected(),.row_done_unit(),.error_code(),.post_owned,.post_done_rank(row_done_rank),
+        .post_done_root(row_done_root),.post_raw_address(raw_address),.post_metadata_address(metadata_address),
+        .post_unit(),.post_epsilon(),.post_raw_acks(raw_acks),.post_metadata_ack(metadata_ack),
+        .rd_req_valid(frame_read),.rd_req_ready(scalar_rows && rd_req_ready),.rd_address(frame_address),
+        .rd_length(frame_length),.rd_rsp_valid(scalar_rows && rd_rsp_valid),.rd_rsp_ready(frame_read_ready),.*
+    );
+
+    assign downstream=phase==Consumers;
+    assign next_req_ready=downstream && desc_req_ready;
+    assign next_rsp_valid=downstream && desc_rsp_valid;
+    assign next_rsp_error=desc_rsp_error;
+    assign next_rsp_data=desc_rsp_data;
+    assign next_release_ready=downstream && normal_release_ready;
+    tri_oracle_pre_post_normalizer_frame_next_c_v1 normalizer (
+        .abort_valid(cancel || failed),.idle(normalizer_idle),.port_idle(normalizer_port_idle),
+        .cfg_valid(pre_cfg_valid && phase==AwaitPre && !stop_new),.cfg_ready(pre_ready),
+        .cfg_new_image(pre_cfg_new_image),.cfg_minimum_matches(pre_cfg_minimum_matches),.cfg_tag_base(pre_cfg_tag_base),
+        .cfg_layer(pre_cfg_layer),.cfg_epoch(pre_cfg_epoch),.cfg_image_start(pre_cfg_image_start),
+        .cfg_input_rows(pre_cfg_input_rows),.cfg_raw_frame_base(pre_cfg_raw_frame_base),
+        .cfg_raw_frame_bytes(pre_cfg_raw_frame_bytes),.cfg_metadata_base(pre_cfg_metadata_base),
+        .cfg_metadata_bytes(pre_cfg_metadata_bytes),.cfg_gamma_base(pre_cfg_gamma_base),
+        .cfg_gamma_bytes(pre_cfg_gamma_bytes),.cfg_compact_output_base(pre_cfg_compact_output_base),
+        .cfg_gamma_exponent(pre_cfg_gamma_exponent),.done_valid(pre_done_valid),.done_ready(pre_done_ready),
+        .done_error(pre_done_error),.done_input_count(pre_done_input_count),.done_kept_count(pre_done_kept_count),
+        .done_tag_base(pre_done_tag_base),.done_epoch(pre_done_epoch),.done_layer(pre_done_layer),
+        .read_req_valid(norm_read),.read_req_ready(!scalar_rows && rd_req_ready),.read_req_address(norm_address),
+        .read_req_length(norm_length),.read_rsp_valid(!scalar_rows && rd_rsp_valid),.read_rsp_ready(norm_read_ready),
+        .read_rsp_error(rd_error),.read_rsp_data(rd_data),.read_rsp_last(rd_last),
+        .next_req_valid(phase==DescriptorOffer || (downstream && next_req_valid)),.next_req_ready(desc_req_ready),
+        .next_req_write(downstream && next_req_write),.next_req_data(next_req_data),
+        .next_req_word(downstream ? next_req_word : 10'd256+rank),
+        .next_rsp_valid(desc_rsp_valid),.next_rsp_error(desc_rsp_error),.next_rsp_data(desc_rsp_data),
+        .next_rsp_ready(phase==DescriptorWait || (downstream && next_rsp_ready)),
+        .next_release_valid(downstream && next_release_valid),.next_release_ready(normal_release_ready),
+        .next_size_request(size_port_request),.next_size_response(size_port_response),.next_size_out_origin(bank_origin),
+        .post_cfg_valid(phase==PostOffer),.post_cfg_ready,.post_cfg_tag_base(saved.target_tag_base),
+        .post_cfg_raw_frame_base(saved.target_raw_base),.post_cfg_raw_frame_bytes(saved.target_raw_bytes),
+        .post_cfg_metadata_base(saved.target_metadata_base),.post_cfg_metadata_bytes(saved.target_metadata_bytes),
+        .post_cfg_gamma_base(saved.gamma_base),.post_cfg_gamma_bytes(saved.gamma_bytes),
+        .post_cfg_feature_base(saved.feature_base),.post_cfg_feature_bytes(saved.feature_bytes),
+        .post_cfg_gamma_exponent(saved.gamma_exponent),.post_cfg_bundle_id(saved.bundle_id),.*
+    );
+endmodule
+`default_nettype wire
