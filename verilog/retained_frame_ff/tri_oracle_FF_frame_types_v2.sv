@@ -5,6 +5,8 @@ package tri_oracle_FF_frame_types_v2;
   // trained-weight policy, gamma table and protected extents. Its row-varying
   // legacy fields are not used as a substitute for an actual row descriptor.
   typedef struct packed {
+    // Kept at the MSB so zero-extended earlier frame images select one plane.
+    logic correction_enable;
     raw32_residual_commit_types_v1::job_t common;
     logic [9:0] upstream_input_count;
     logic [63:0] post_code_base,post_feature_base,post_feature_bytes;

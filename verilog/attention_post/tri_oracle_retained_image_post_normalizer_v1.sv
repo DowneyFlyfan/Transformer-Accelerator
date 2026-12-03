@@ -28,7 +28,7 @@ endpackage
 // the caller provides the adjacent normalized text rows and the compact RAW
 // residual allocation. POST gamma and output allocations must be independent
 // of every other live allocation across clients.
-module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEADS=1,SUPPORT_TEXT=0) (
+module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEADS=1,SUPPORT_TEXT=0,SUPPORT_FF=0) (
     input wire logic clk,rst_n,cancel,
     input wire logic image_cfg_valid,output wire logic image_cfg_ready,
     input wire tri_oracle_image_post_types_v1::descriptor_t image_cfg,
@@ -171,8 +171,16 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     output logic [7:0] feature_strobe,
     input logic feature_rsp_valid,
     output logic feature_rsp_ready,
-    input logic feature_rsp_error
-
+    input logic feature_rsp_error,
+    input logic ff_program_valid,output logic ff_program_ready,
+    input tri_oracle_FF_frame_types_v2::frame_t ff_program_frame,
+    output logic ff_owner,ff_epoch_fault,
+    output logic ff_row_done_valid,ff_row_done_error,input logic ff_row_done_ready,
+    output logic [31:0] ff_row_done_tag,output logic [9:0] ff_row_done_rank,
+    output logic ff_frame_done_valid,ff_frame_done_error,input logic ff_frame_done_ready,
+    output logic [9:0] ff_completed_rows,
+    output logic [533:0] ff_strip_request,input logic [111:0] ff_strip_response,
+    output logic [7:0] wr_strobe
 );
     typedef enum logic [3:0] {AwaitPre, Pre, Prepare, DescriptorOffer, DescriptorWait,
         SizeWalk, RowOffer, RowWait, PostOffer, Normalize, Consumers, Retire, WaitRetire, MixedRetained,
@@ -223,8 +231,27 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     tri_oracle_image_post_types_v1::mixed_error_t fail_reason;
     tri_oracle_token_size_types::request_t size_port_request;
     tri_oracle_token_size_types::response_t size_port_response;
-    wire stop_new=failed || cancel || frame_reset || epoch_fault || bias_fault;
-    assign reset_required=failed || frame_reset || epoch_fault || bias_fault;
+    logic post_cfg_permitted,post_cfg_fire,normal_post_ready,normal_post_done_valid,new_grant_permitted;
+    logic parent_rd_valid,parent_rd_ready,parent_rsp_valid,parent_rsp_ready,parent_rsp_last,parent_rsp_error;
+    logic [63:0] parent_rd_address,parent_rsp_data;
+    logic [4:0] parent_rd_length;
+    logic parent_wr_valid,parent_wr_ready,parent_data_valid,parent_data_ready,parent_last;
+    logic parent_ack_valid,parent_ack_ready,parent_ack_error,parent_classifier_rst_n;
+    logic [63:0] parent_wr_address,parent_data;
+    logic [4:0] parent_wr_length;
+    tri_oracle_fabric_owner_types::request_t parent_backend;
+    tri_oracle_fabric_owner_types::response_t parent_backend_response;
+    tri_oracle_wac_softmax_types::request_t parent_softmax;
+    logic [399:0] parent_head_request;
+    tri_oracle_next_c_types_v1::request_t consumer_c_request;
+    tri_oracle_next_c_types_v1::response_t consumer_c_response;
+    tri_oracle_token_size_types::request_t consumer_size_request;
+    logic consumer_req_valid,consumer_req_write,consumer_rsp_ready,consumer_release_valid;
+    logic [9:0] consumer_req_word;
+    logic [63:0] consumer_req_data;
+    wire parent_fault=failed || frame_reset || epoch_fault || bias_fault;
+    wire stop_new=cancel || parent_fault || ff_epoch_fault;
+    assign reset_required=parent_fault || ff_epoch_fault;
     assign pre_cfg_ready=phase==AwaitPre && !stop_new && pre_ready;
     assign cfg_ready=phase==Prepare && !stop_new && qkv_ready &&
         (bias_prepared || (!bias_busy && (!cfg_valid || !valid_batch)));
@@ -400,7 +427,7 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
             rank<=0; root<=0; previous_pre_rank<=0; image_start<=0; input_rows<=0; kept<=0;
             new_image<=0; layer<=0; epoch<=0; pre_tag<=0; compact_base<=0; saved<='0;
         end else begin
-            if(phase!=AwaitPre && phase!=MixedComplete && !failed && (cancel || epoch_fault || frame_reset || bias_fault)) begin
+            if(phase!=AwaitPre && phase!=MixedComplete && !failed && (cancel || epoch_fault || frame_reset || bias_fault || ff_epoch_fault)) begin
                 failed<=1;
                 fail_reason<=(phase==RowWait && row_done_valid && row_bad) ? tri_oracle_image_post_types_v1::PublicationFailure :
                     tri_oracle_image_post_types_v1::Interrupted;
@@ -463,8 +490,8 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
                         end
                     end
                 end
-                PostOffer: if(post_cfg_ready) phase<=Normalize;
-                Normalize: if(post_done_valid && post_done_ready) begin
+                PostOffer: if(post_cfg_fire) phase<=Normalize;
+                Normalize: if(normal_post_done_valid && normal_post_ready) begin
                     if(post_done_error || post_done_tag_base!=saved.target_tag_base ||
                         post_done_layer!=layer || post_done_epoch!=epoch || post_done_count!=kept ||
                         post_done_code_base!=compact_base || post_done_feature_base!=saved.feature_base ||
@@ -497,15 +524,15 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     // Only the subsequent consumer can issue external size queries on this lease.
     always_comb begin
         size_port_request='0;
-        if (downstream) size_port_request=next_size_request;
+        if (downstream) size_port_request=consumer_size_request;
         else if (phase==SizeWalk) begin
             size_port_request.query_valid=query_banks;
             size_port_request.query_position=bank_position;
             size_port_request.out_ready=accept_count;
         end
     end
-    assign next_size_response=downstream ? size_port_response : '0;
-    assign next_size_out_origin=downstream ? bank_origin : '0;
+    assign next_size_response=downstream && !SUPPORT_FF ? size_port_response : '0;
+    assign next_size_out_origin=downstream && !SUPPORT_FF ? bank_origin : '0;
     always_ff @(posedge clk or negedge rst_n) begin
         if(!rst_n) begin
             origin_seen<=0; origin_bad<=0; previous_bank_origin<=0;
@@ -537,10 +564,96 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
     // The normalizer grants PRE admission to POST only with its row source
     // retired and the physical buses quiet. The final row Done is itself
     // after the scalar metadata response. These are the mux transfer points.
-    assign rd_req_valid=scalar_rows ? frame_read : norm_read;
-    assign rd_rsp_ready=scalar_rows ? frame_read_ready : norm_read_ready;
-    assign rd_address=scalar_rows ? frame_address : norm_address;
-    assign rd_length=scalar_rows ? frame_length : norm_length;
+    assign parent_rd_valid=scalar_rows ? frame_read : norm_read;
+    assign parent_rsp_ready=scalar_rows ? frame_read_ready : norm_read_ready;
+    assign parent_rd_address=scalar_rows ? frame_address : norm_address;
+    assign parent_rd_length=scalar_rows ? frame_length : norm_length;
+    assign softmax_request=ff_owner ? '0 : parent_softmax;
+    assign head_request=ff_owner ? '0 : parent_head_request;
+
+    if (SUPPORT_FF) begin : ff_path
+        logic handoff_post_ready;
+        logic [3:0][63:0] retained_base,retained_bytes;
+        wire parent_quiet=!batch_inflight && !scalar_rows && !projection_owned && !post_owned &&
+            !cache_write_valid && !cache_write_rsp_valid && !operand_req_valid && !operand_rsp_valid &&
+            !memory_read_valid && !memory_rsp_valid && !softmax_response.out_valid && !head_response[70] &&
+            !vector_req_valid && !vector_rsp_valid && !feature_req_valid && !feature_data_valid && !feature_rsp_valid;
+        // Joint publication: the public observer and the FF program accept the
+        // same held POST result on the same clock edge. Neither can retire it early.
+        assign post_done_valid=normal_post_done_valid && handoff_post_ready;
+        assign normal_post_ready=post_done_ready && handoff_post_ready;
+        assign retained_base={saved.text_target_base,saved.text_source_base,model_base,cache_base};
+        assign retained_bytes={mixed_active ? saved.text_target_bytes : 64'd0,
+                               mixed_active ? saved.text_source_bytes : 64'd0,model_bytes,cache_bytes};
+        assign classifier_rst_n=ff_owner ? fabric_request.rst_n : parent_classifier_rst_n;
+        tri_oracle_retained_ff_handoff_v1 handoff(
+            .clk,.rst_n,.cancel,.parent_fault,
+            .program_valid(ff_program_valid),.program_ready(ff_program_ready),.program_frame(ff_program_frame),
+            .post_cfg_permitted,.post_cfg_pending(phase==PostOffer),.post_cfg_fire,
+            .post_raw_base(saved.target_raw_base),.post_raw_bytes(saved.target_raw_bytes),
+            .post_metadata_base(saved.target_metadata_base),.post_metadata_bytes(saved.target_metadata_bytes),
+            .post_done_valid(normal_post_done_valid && post_done_ready),.post_done_ready(handoff_post_ready),
+            .post_done_error,.post_done_tag_base,.post_done_layer,.post_done_epoch,.post_done_count,
+            .post_done_code_base,.post_done_feature_base,.post_done_bundle(post_done_bundle_id),
+            .retained_base,.retained_bytes,.store_context_owned,.store_release_valid,.store_release_ready,
+            .parent_engines_idle(parent_quiet),.physical_compute_rst_n(fabric_request.rst_n),
+            .physical_aux_unowned_response((!ff_owner && ff_strip_response[110]) ||
+                (ff_owner && (head_response[70] || softmax_response.out_valid || operand_rsp_valid ||
+                              memory_rsp_valid || cache_write_rsp_valid || vector_rsp_valid || feature_rsp_valid))),
+            .ff_owner,.new_grant_permitted,.epoch_fault(ff_epoch_fault),
+            .next_c_request(consumer_c_request),.next_c_response(consumer_c_response),
+            .next_size_request(consumer_size_request),.next_size_response(downstream ? size_port_response : '0),
+            .next_size_out_origin(bank_origin),
+            .next_req_valid(consumer_req_valid),.next_req_write(consumer_req_write),.next_req_word(consumer_req_word),
+            .next_req_data(consumer_req_data),.next_rsp_ready(consumer_rsp_ready),.next_release_valid(consumer_release_valid),
+            .next_req_ready(downstream && desc_req_ready),.next_rsp_valid(downstream && desc_rsp_valid),
+            .next_rsp_data(desc_rsp_data),.next_rsp_error(desc_rsp_error),.next_release_ready(downstream && normal_release_ready),
+            .parent_backend_request(parent_backend),.parent_backend_response,.fabric_request,.fabric_response,
+            .parent_strip_request('0),.parent_strip_response(),.physical_strip_request(ff_strip_request),
+            .physical_strip_response(ff_strip_response),
+            .parent_read_valid(parent_rd_valid),.parent_read_ready(parent_rd_ready),
+            .parent_read_address(parent_rd_address),.parent_read_length(parent_rd_length),
+            .parent_rsp_valid,.parent_rsp_ready,.parent_rsp_last,.parent_rsp_error,.parent_rsp_data,
+            .read_valid(rd_req_valid),.read_ready(rd_req_ready),.read_address(rd_address),.read_length(rd_length),
+            .read_rsp_valid(rd_rsp_valid),.read_rsp_ready(rd_rsp_ready),.read_rsp_last(rd_last),
+            .read_rsp_error(rd_error),.read_rsp_data(rd_data),
+            .parent_write_valid(parent_wr_valid),.parent_write_ready(parent_wr_ready),
+            .parent_write_address(parent_wr_address),.parent_write_length(parent_wr_length),
+            .parent_data_valid,.parent_data_ready,.parent_last,.parent_data,.parent_strobe(8'hff),
+            .parent_ack_valid,.parent_ack_ready,.parent_ack_error,
+            .write_valid(wr_req_valid),.write_ready(wr_req_ready),.write_address(wr_address),.write_length(wr_length),
+            .data_valid(wr_data_valid),.data_ready(wr_data_ready),.data_last(wr_last),.data(wr_data),.strobe(wr_strobe),
+            .ack_valid(wr_rsp_valid),.ack_error(wr_error),.ack_ready(wr_rsp_ready),
+            .row_done_valid(ff_row_done_valid),.row_done_ready(ff_row_done_ready),.row_done_error(ff_row_done_error),
+            .row_done_tag(ff_row_done_tag),.row_done_rank(ff_row_done_rank),.frame_done_valid(ff_frame_done_valid),
+            .frame_done_ready(ff_frame_done_ready),.frame_done_error(ff_frame_done_error),.completed_rows(ff_completed_rows),
+            .active(),.idle(),.scratch_ACK(),.raw_ACK(),.metadata_ACK(),.ACK_rank()
+        );
+    end else begin : external_consumer
+        assign post_cfg_permitted=1'b1;
+        assign new_grant_permitted=1'b1;
+        assign normal_post_ready=post_done_ready;
+        assign post_done_valid=normal_post_done_valid;
+        assign consumer_c_request=next_c_request;
+        assign consumer_size_request=next_size_request;
+        assign {consumer_req_valid,consumer_req_write,consumer_req_word,consumer_req_data,
+                consumer_rsp_ready,consumer_release_valid}=
+               {next_req_valid,next_req_write,next_req_word,next_req_data,next_rsp_ready,next_release_valid};
+        assign fabric_request=parent_backend;
+        assign parent_backend_response=fabric_response;
+        assign classifier_rst_n=parent_classifier_rst_n;
+        assign {rd_req_valid,rd_address,rd_length,rd_rsp_ready}=
+               {parent_rd_valid,parent_rd_address,parent_rd_length,parent_rsp_ready};
+        assign {parent_rd_ready,parent_rsp_valid,parent_rsp_data,parent_rsp_last,parent_rsp_error}=
+               {rd_req_ready,rd_rsp_valid,rd_data,rd_last,rd_error};
+        assign {wr_req_valid,wr_address,wr_length,wr_data_valid,wr_data,wr_last,wr_rsp_ready}=
+               {parent_wr_valid,parent_wr_address,parent_wr_length,parent_data_valid,parent_data,parent_last,parent_ack_ready};
+        assign {parent_wr_ready,parent_data_ready,parent_ack_valid,parent_ack_error}=
+               {wr_req_ready,wr_data_ready,wr_rsp_valid,wr_error};
+        assign wr_strobe=8'hff;
+        assign {ff_program_ready,ff_owner,ff_epoch_fault,ff_row_done_valid,ff_row_done_error,
+                ff_row_done_tag,ff_row_done_rank,ff_frame_done_valid,ff_frame_done_error,ff_completed_rows,ff_strip_request}='0;
+    end
 
     tri_oracle_retained_frame_output #(.PREDICT_HEADS(PREDICT_HEADS),.SUPPORT_TEXT(SUPPORT_TEXT)) attention (
         .cfg_valid(cfg_valid && phase==Prepare && !stop_new && valid_batch && bias_prepared),.cfg_ready(qkv_ready),
@@ -561,17 +674,28 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
         .all_contexts_collected(),.row_done_unit(),.error_code(),.post_owned,.post_done_rank(row_done_rank),
         .post_done_root(row_done_root),.post_raw_address(raw_address),.post_metadata_address(metadata_address),
         .post_unit(),.post_epsilon(),.post_raw_acks(raw_acks),.post_metadata_ack(metadata_ack),
-        .rd_req_valid(frame_read),.rd_req_ready(scalar_rows && rd_req_ready),.rd_address(frame_address),
-        .rd_length(frame_length),.rd_rsp_valid(scalar_rows && rd_rsp_valid),.rd_rsp_ready(frame_read_ready),.*
+        .fabric_request(parent_backend),.fabric_response(parent_backend_response),.classifier_rst_n(parent_classifier_rst_n),
+        .softmax_request(parent_softmax),.softmax_response(ff_owner ? '0 : softmax_response),
+        .head_request(parent_head_request),.head_response(ff_owner ? '0 : head_response),
+        .wr_req_valid(parent_wr_valid),.wr_req_ready(parent_wr_ready),.wr_address(parent_wr_address),.wr_length(parent_wr_length),
+        .wr_data_valid(parent_data_valid),.wr_data_ready(parent_data_ready),.wr_data(parent_data),.wr_last(parent_last),
+        .wr_rsp_valid(parent_ack_valid),.wr_rsp_ready(parent_ack_ready),.wr_error(parent_ack_error),
+        .rd_req_valid(frame_read),.rd_req_ready(scalar_rows && parent_rd_ready),.rd_address(frame_address),
+        .rd_length(frame_length),.rd_rsp_valid(scalar_rows && parent_rsp_valid),.rd_rsp_ready(frame_read_ready),
+        .rd_data(parent_rsp_data),.rd_last(parent_rsp_last),.rd_error(parent_rsp_error),.*
     );
 
     assign downstream=phase==Consumers;
-    assign next_req_ready=downstream && desc_req_ready;
-    assign next_rsp_valid=downstream && desc_rsp_valid;
-    assign next_rsp_error=desc_rsp_error;
-    assign next_rsp_data=desc_rsp_data;
-    assign next_release_ready=downstream && normal_release_ready;
-    tri_oracle_pre_post_normalizer_frame_next_c_v1 normalizer (
+    assign next_req_ready=!SUPPORT_FF && downstream && desc_req_ready;
+    assign next_rsp_valid=!SUPPORT_FF && downstream && desc_rsp_valid;
+    assign next_rsp_error=!SUPPORT_FF && desc_rsp_error;
+    assign next_rsp_data=SUPPORT_FF ? '0 : desc_rsp_data;
+    assign next_release_ready=!SUPPORT_FF && downstream && normal_release_ready;
+    assign next_c_response=SUPPORT_FF ? '0 : consumer_c_response;
+    assign post_cfg_fire=phase==PostOffer && post_cfg_permitted && post_cfg_ready && !stop_new;
+    tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 normalizer (
+        .new_grant_permitted,.next_c_request(consumer_c_request),.next_c_response(consumer_c_response),
+        .post_done_valid(normal_post_done_valid),.post_done_ready(normal_post_ready),
         .abort_valid(cancel || failed),.idle(normalizer_idle),.port_idle(normalizer_port_idle),
         .cfg_valid(pre_cfg_valid && phase==AwaitPre && !stop_new),.cfg_ready(pre_ready),
         .cfg_new_image(pre_cfg_new_image),.cfg_minimum_matches(pre_cfg_minimum_matches),.cfg_tag_base(pre_cfg_tag_base),
@@ -583,18 +707,18 @@ module tri_oracle_retained_image_post_normalizer_v1 #(parameter bit PREDICT_HEAD
         .cfg_gamma_exponent(pre_cfg_gamma_exponent),.done_valid(pre_done_valid),.done_ready(pre_done_ready),
         .done_error(pre_done_error),.done_input_count(pre_done_input_count),.done_kept_count(pre_done_kept_count),
         .done_tag_base(pre_done_tag_base),.done_epoch(pre_done_epoch),.done_layer(pre_done_layer),
-        .read_req_valid(norm_read),.read_req_ready(!scalar_rows && rd_req_ready),.read_req_address(norm_address),
-        .read_req_length(norm_length),.read_rsp_valid(!scalar_rows && rd_rsp_valid),.read_rsp_ready(norm_read_ready),
-        .read_rsp_error(rd_error),.read_rsp_data(rd_data),.read_rsp_last(rd_last),
-        .next_req_valid((phase==Prepare && bias_read) || phase==DescriptorOffer || (downstream && next_req_valid)),
+        .read_req_valid(norm_read),.read_req_ready(!scalar_rows && parent_rd_ready),.read_req_address(norm_address),
+        .read_req_length(norm_length),.read_rsp_valid(!scalar_rows && parent_rsp_valid),.read_rsp_ready(norm_read_ready),
+        .read_rsp_error(parent_rsp_error),.read_rsp_data(parent_rsp_data),.read_rsp_last(parent_rsp_last),
+        .next_req_valid((phase==Prepare && bias_read) || phase==DescriptorOffer || (downstream && consumer_req_valid)),
         .next_req_ready(desc_req_ready),
-        .next_req_write(downstream && next_req_write),.next_req_data(next_req_data),
-        .next_req_word(downstream ? next_req_word : phase==Prepare ? bias_word : 10'd256+rank),
+        .next_req_write(downstream && consumer_req_write),.next_req_data(consumer_req_data),
+        .next_req_word(downstream ? consumer_req_word : phase==Prepare ? bias_word : 10'd256+rank),
         .next_rsp_valid(desc_rsp_valid),.next_rsp_error(desc_rsp_error),.next_rsp_data(desc_rsp_data),
-        .next_rsp_ready((phase==Prepare && bias_accept_response) || phase==DescriptorWait || (downstream && next_rsp_ready)),
-        .next_release_valid(downstream && next_release_valid),.next_release_ready(normal_release_ready),
+        .next_rsp_ready((phase==Prepare && bias_accept_response) || phase==DescriptorWait || (downstream && consumer_rsp_ready)),
+        .next_release_valid(downstream && consumer_release_valid),.next_release_ready(normal_release_ready),
         .next_size_request(size_port_request),.next_size_response(size_port_response),.next_size_out_origin(bank_origin),
-        .post_cfg_valid(phase==PostOffer),.post_cfg_ready,.post_cfg_tag_base(saved.target_tag_base),
+        .post_cfg_valid(phase==PostOffer && post_cfg_permitted && !stop_new),.post_cfg_ready,.post_cfg_tag_base(saved.target_tag_base),
         .post_cfg_raw_frame_base(saved.target_raw_base),.post_cfg_raw_frame_bytes(saved.target_raw_bytes),
         .post_cfg_metadata_base(saved.target_metadata_base),.post_cfg_metadata_bytes(saved.target_metadata_bytes),
         .post_cfg_gamma_base(saved.gamma_base),.post_cfg_gamma_bytes(saved.gamma_bytes),

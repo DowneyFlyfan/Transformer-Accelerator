@@ -5,7 +5,7 @@ SystemVerilog reproduction of [Tri-Oracle](https://doi.org/10.1109/ISSCC49663.20
 Verified with Cadence Xcelium:
 
 - One continuous layer-19 run verified token merging, attention, output projection and residual writes for 241 image and 40 text tokens, plus image normalization. All nine output streams matched 6,439,320 reference bytes.
-- One trained feed-forward row matched prediction, intermediate values, outputs, residual storage and next normalization on 20 arrays, completing 257 write acknowledgments.
+- Reusing the verified layer-19 residuals, the feed-forward test regenerated all 241 normalized image rows. The first 16 matched all 32,768 layer-20 codes, including rows with predicted skips and clipping corrections.
 - A layer-2 row verified 1,512 predicted skips. Gate and up matrix reads were 8,437,760 bytes each; the calculated, unexecuted all-KEEP reference is 11,534,336 bytes each.
 - Shared-normalizer handoff retained the 264-row frame and memory lease. Separate component tests passed 88 protocol controls.
 - The [reset-retention variant](verilog/native_persistent_reset/primitive_retention_tb_v1.sv) preserved merge, sign and token-size state across compute resets in 20 arrays. [Compile separately](syn/tri_oracle_persistent_reset_sources.json).
@@ -14,6 +14,6 @@ Verified with Cadence Xcelium:
 
 [Native testbench](verilog/tri_oracle_raw32_residual_commit_tb.sv) · [Protocol controls](verilog/tri_oracle_raw32_residual_protocol_tb.sv) · [Numerical checker](syn/check_tri_oracle_raw32_residual_native.py)
 
-The trained feed-forward tests replay prior normalized data. Continuous hardware integration, task accuracy, current mapping and routed timing remain unfinished. Paper performance is unverified.
+Full-frame feed-forward completion, task accuracy, current mapping and routed timing remain unfinished. Paper performance is unverified.
 
 Data, memory libraries, build outputs, logs and verification records stay in `.cache/`. Memory models and trained weights must be supplied locally.
