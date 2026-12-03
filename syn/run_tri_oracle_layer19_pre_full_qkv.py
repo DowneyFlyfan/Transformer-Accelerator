@@ -29,7 +29,7 @@ SLOTS = 281
 TEXT = [*range(5), *range(246,SLOTS)]
 
 
-def prepare(work):
+def prepare(work, mixed=False):
     # Reuse the pinned PRE/QKV source bundle and trained inputs; switch the
     # new work directory's generated harness to full-frame mode before launch.
     pins, expected_pre, _, bundle = first.prepare(work)
@@ -89,6 +89,9 @@ def prepare(work):
     for path in [bundle,work/"text_only.hex",work/"text_bias_only.hex", predictor, bench, ROOT/CHECKER,
                  ROOT/PEER,Path(__file__).resolve()]:
         pins[pre.relative(path)] = pre.digest(path)
+    if mixed:
+        import tri_oracle_layer19_mixed_bench
+        tri_oracle_layer19_mixed_bench.prepare(work, bench, bundle, pins)
     pre.source_check(pins)
     return pins,expected_pre,bundle
 
@@ -153,16 +156,19 @@ def verify(work,expected_pre,log):
                     checked_scores=473760,physical_cache_reads=157952,mask="fd6c64bf"),scope="One trained layer-19 frame through live head prediction. Cache held for a later attention row.")
 
 
-def run(work):
-    pins,expected,bundle=prepare(work)
+def run(work, mixed=False):
+    pins,expected,bundle=prepare(work, mixed)
     scratch=work/"scratch"; scratch.mkdir()
     cmd=["docker","exec","-u",f"{os.getuid()}:{os.getgid()}","-w",str(work)]
     for key in ("TMP","TMPDIR","TEMP","CDS_TMP_DIR","XDG_CACHE_HOME"):
         cmd+=["-e",f"{key}={scratch}"]
-    cmd+=["cadence-ddi","timeout","-k","30","86400","prlimit",f"--as={14<<30}","--",
+    cmd+=["cadence-ddi","timeout","-k","30","432000" if mixed else "86400","prlimit",f"--as={14<<30}","--",
           "/opt/cadence/bin/xrun","-64bit","-sv","-notimingchecks","-xmerror","RECOME","-xmerror","CUVDSI",
           "-xmerror","CUVDSO","-incdir",str(ROOT),"-top",TOP,str(bundle),f"+PRE={pre.PRE}",f"+MERGE={pre.MERGE}",
           f"+JOURNAL={work/'pre.journal'}",f"+QKV={first.FRAME}",f"+TEXT={work}",f"+PREDICTOR={PREDICTOR}"]
+    if mixed:
+        from tri_oracle_layer19_mixed_bench import CAUSAL
+        cmd += [f"+MIXED_FIXTURE={work/'mixed_fixture'}", f"+MIXED_ACTUAL={work/'mixed_actual'}", f"+MIXED_CAUSAL={CAUSAL}"]
     pre.save(work/"command.json",{"argv":cmd,"sources_and_inputs":pins})
     start=time.monotonic()
     with (work/"console.log").open("x") as console:
@@ -174,21 +180,28 @@ def run(work):
     checked(rc==0 and not re.search(r'^\w+: \*[EF],',log,re.M),"Native projection or prediction failed")
     warnings=sorted(set(re.findall(r'\*W,(\w+)',log)))
     checked(not set(warnings)-{"NODNTW"},f"Unexpected Xcelium warnings: {warnings}")
-    return dict(passed=True,native_exit=rc,wall_seconds=elapsed,warnings=warnings,**verify(work,expected,log),
+    results = verify(work,expected,log)
+    if mixed:
+        import tri_oracle_layer19_mixed_bench
+        results.update(tri_oracle_layer19_mixed_bench.verify(work,log))
+    return dict(passed=True,native_exit=rc,wall_seconds=elapsed,warnings=warnings,**results,
                 paper_matching=False,physical_advancement_allowed=False)
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work",required=True,type=Path)
-    work=parser.parse_args().work.resolve()
+    parser.add_argument("--mixed-output",action="store_true",
+                        help="Continue through 281 live attention and output rows, image POST and public retirement")
+    args=parser.parse_args()
+    work=args.work.resolve()
     checked(not (pre.CACHE/"pxie1_placement_timing_v1/active_eda_owner.json").exists(),"A remote chip tool owns the slot")
     processes=subprocess.check_output(["docker","top","cadence-ddi","-eo","pid,stat,comm"],text=True)
     checked(not any(r.split()[-1] in {"xrun","xmsim","xmelab","genus","innovus"} and
                     not r.split()[1].startswith("Z") for r in processes.splitlines()[1:]),"Cadence is busy")
     admit_work(work)
     try:
-        result=run(work)
+        result=run(work,args.mixed_output)
     except (ValueError,OSError,KeyError,subprocess.SubprocessError) as exc:
         result=dict(passed=False,error=str(exc),paper_matching=False,physical_advancement_allowed=False)
     pre.save(work/"verification.json",result)

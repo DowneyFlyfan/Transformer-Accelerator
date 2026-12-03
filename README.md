@@ -4,7 +4,7 @@ SystemVerilog reproduction of [Tri-Oracle](https://doi.org/10.1109/ISSCC49663.20
 
 Verified with Cadence Xcelium:
 
-- Projection and attention matched 575,488 context values across 281 queries and 32 heads, including causal token sizes and memory transactions.
+- One continuous layer-19 run verified token merging, attention, output projection and residual writes for 241 image and 40 text tokens, plus image normalization. All nine output streams matched 6,439,320 reference bytes.
 - One trained feed-forward row matched prediction, intermediate values, outputs, residual storage and next normalization on 20 arrays, completing 257 write acknowledgments.
 - A layer-2 row verified 1,512 predicted skips. Gate and up matrix reads were 8,437,760 bytes each; the calculated, unexecuted all-KEEP reference is 11,534,336 bytes each.
 - Shared-normalizer handoff retained the 264-row frame and memory lease. Separate component tests passed 88 protocol controls.
