@@ -14,8 +14,11 @@ module tri_oracle_FF_registered_poison_v1 #(
   // Required unknowns are converted to known failure, rather than healed by
   // returning to0. Only a real coupled epoch reset may clear poison_q.
   always_ff @(posedge clk or negedge rst_n)begin
-    if(rst_n===1'b0)poison_q<=1'b0;
-    else if(rst_n!==1'b1 || external_cancel_q!==1'b0 ||
+    if(!rst_n)poison_q<=1'b0;
+    // synthesis translate_off
+    else if(rst_n!==1'b1)poison_q<=1'b1;
+    // synthesis translate_on
+    else if(external_cancel_q!==1'b0 ||
       fault_observations!=={FaultBits{1'b0}} || (active && owner_held!==1'b1))poison_q<=1'b1;
   end
   assign abort_registered=poison_q || (external_cancel_q!==1'b0);

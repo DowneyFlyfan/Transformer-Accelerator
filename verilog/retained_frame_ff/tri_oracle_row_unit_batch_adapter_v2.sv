@@ -44,7 +44,7 @@ module tri_oracle_row_unit_batch_adapter_v2 (
   always_comb begin
     batch_end={1'b0,cfg_batch_start}+11'(cfg_batch_tokens);
     maximum_tag={1'b0,cfg_frame.common.source_tag}+33'(cfg_frame.upstream_input_count)-33'd1;
-    cfg_bad=$isunknown({cfg_frame,cfg_batch_start,cfg_batch_tokens,cfg_batch_tag}) ||
+    cfg_bad=simulation_unknown(^{cfg_frame,cfg_batch_start,cfg_batch_tokens,cfg_batch_tag}) ||
       cfg_frame.common.normalization_role!=1 || cfg_frame.common.phase!=1 ||
       cfg_frame.common.source_layer>=22 || cfg_frame.common.kept_count==0 ||
       cfg_frame.common.kept_count>576 || cfg_frame.common.input_count!=cfg_frame.common.kept_count ||
@@ -53,14 +53,14 @@ module tri_oracle_row_unit_batch_adapter_v2 (
       batch_end>{1'b0,cfg_frame.common.kept_count} || maximum_tag[32];
     selected_rank={1'b0,saved_batch.start_rank}+11'(slot);
     selected_position={1'b0,saved_frame.common.image_start}+{1'b0,root_origin};
-    root_bad=$isunknown({root_origin,root_count,root_last}) || root_origin>=576 ||
+    root_bad=simulation_unknown(^{root_origin,root_count,root_last}) || root_origin>=576 ||
       root_count==0 || root_count>576 || selected_position[10] || selected_position==0 ||
       root_last!=(selected_rank+11'd1=={1'b0,saved_frame.common.kept_count}) ||
       (slot!=0 && root_origin<=previous_root);
     // common.source_tag is the held SOURCE TAG BASE for frame_t, not a row tag.
     // Actual row source_tag and unit always come from this descriptor response.
     upstream_rank={1'b0,next_rsp_data[31:0]}-{1'b0,saved_frame.common.source_tag};
-    descriptor_bad=$isunknown(next_rsp_data) || next_rsp_data[63:61]!=3'b010 ||
+    descriptor_bad=simulation_unknown(^next_rsp_data) || next_rsp_data[63:61]!=3'b010 ||
       next_rsp_data[51:42]!=selected_rank[9:0] || next_rsp_data[41:32]!=selected_origin ||
       upstream_rank[32] || upstream_rank>=33'(saved_frame.common.input_count) ||
       upstream_rank>=33'(saved_frame.upstream_input_count) ||
@@ -92,7 +92,7 @@ module tri_oracle_row_unit_batch_adapter_v2 (
     next_req_data=64'd0;
     request_fire=next_req_valid===1'b1 && next_req_ready===1'b1;
     ambiguous_response=read_owned && next_rsp_valid!==1'b0 &&
-      $isunknown({next_rsp_valid,next_rsp_error,next_rsp_data});
+      simulation_unknown(^{next_rsp_valid,next_rsp_error,next_rsp_data});
     next_rsp_ready=rst_n===1'b1 && read_owned && !read_quarantined && !ambiguous_response;
     response_fire=next_rsp_valid===1'b1 && next_rsp_ready===1'b1;
     unexpected_response=rst_n===1'b1 && next_rsp_valid!==1'b0 && !read_owned;
@@ -101,7 +101,7 @@ module tri_oracle_row_unit_batch_adapter_v2 (
     batch_fire=batch_valid===1'b1 && batch_ready===1'b1;
     fault_now=unexpected_response || ambiguous_response ||
       (held_context && (abort_valid!==1'b0 || owner_held!==1'b1)) ||
-      (state==Idle && cfg_valid!==1'b0 && $isunknown({cfg_valid,abort_valid,owner_held})) ||
+      (state==Idle && cfg_valid!==1'b0 && simulation_unknown(^{cfg_valid,abort_valid,owner_held})) ||
       (state==WaitRoot && root_valid!==1'b0 && root_valid!==1'b1) ||
       (state==OfferRead && next_req_ready!==1'b0 && next_req_ready!==1'b1) ||
       (state==OfferBatch && batch_ready!==1'b0 && batch_ready!==1'b1) ||
@@ -124,7 +124,7 @@ module tri_oracle_row_unit_batch_adapter_v2 (
       // PRE-edge association is authoritative, including response appearance
       // on an exposed request's acceptance edge. No retroactive ownership.
       if(unexpected_response || ambiguous_response ||
-         (state==OfferRead && $isunknown(next_req_ready)))read_quarantined<=1;
+         (state==OfferRead && simulation_unknown(^next_req_ready)))read_quarantined<=1;
       case(state)
         Idle:begin
           if(cfg_fire)begin

@@ -19,6 +19,14 @@ module tri_oracle_FF_owned_read_v1 #(
   input logic rsp_valid,rsp_last,rsp_error,input logic [63:0] rsp_data,
   output logic rsp_ready,output logic fault,unowned_response,quiet
 );
+  // Reduction XOR of a packed input is X if any bit is X or Z.
+  // Only simulation can observe these values on a digital interface.
+  function automatic logic simulation_unknown(input logic parity);
+    simulation_unknown = 1'b0;
+    // synthesis translate_off
+    simulation_unknown = $isunknown(parity);
+    // synthesis translate_on
+  endfunction
   localparam int OwnerBits=Clients<2 ? 1:$clog2(Clients);
   logic offer,owned,quarantine,sticky;
   logic [OwnerBits-1:0] owner;
@@ -40,24 +48,24 @@ module tri_oracle_FF_owned_read_v1 #(
     request_fire=req_valid && (req_ready===1'b1);
     response_fire=(rsp_valid===1'b1) && rsp_ready;
     unowned_response=(rst_n===1'b1) && (rsp_valid!==1'b0) && !owned;
-    bad=(rst_n===1'b1) && ($isunknown(rsp_valid) || unowned_response ||
-      (offer && ($isunknown(req_ready) || client_valid[owner]!==1'b1 ||
+    bad=(rst_n===1'b1) && (simulation_unknown(^rsp_valid) || unowned_response ||
+      (offer && (simulation_unknown(^req_ready) || client_valid[owner]!==1'b1 ||
         client_address[owner]!==address || client_length[owner]!==length)) ||
-      (owned && $isunknown(client_rsp_ready[owner])) ||
-      (response_fire && (rsp_error!==1'b0 || $isunknown({rsp_data,rsp_last}) || rsp_last!==(beat+1==length))));
+      (owned && simulation_unknown(^client_rsp_ready[owner])) ||
+      (response_fire && (rsp_error!==1'b0 || simulation_unknown(^{rsp_data,rsp_last}) || rsp_last!==(beat+1==length))));
     if(!offer && !owned)begin
-      if($isunknown(client_valid))bad=1;
-      if(selected>=0 && ($isunknown({client_address[selected],client_length[selected]}) ||
+      if(simulation_unknown(^client_valid))bad=1;
+      if(selected>=0 && (simulation_unknown(^{client_address[selected],client_length[selected]}) ||
         client_length[selected]==0 || client_length[selected]>16))bad=1;
     end
     fault=sticky || quarantine || bad;
     quiet=(rst_n===1'b1) && !offer && !owned && !quarantine && rsp_valid===1'b0;
   end
   always_ff @(posedge clk or negedge rst_n)begin
-    if(rst_n===1'b0)begin offer<=0;owned<=0;quarantine<=0;sticky<=0;owner<=0;address<=0;length<=0;beat<=0;end
+    if(!rst_n)begin offer<=0;owned<=0;quarantine<=0;sticky<=0;owner<=0;address<=0;length<=0;beat<=0;end
     else begin
       if(bad)sticky<=1;
-      if($isunknown(rsp_valid) || unowned_response || (offer && $isunknown(req_ready)) ||
+      if(simulation_unknown(^rsp_valid) || unowned_response || (offer && simulation_unknown(^req_ready)) ||
         (response_fire && rsp_last!==(beat+1==length)))quarantine<=1;
       if(!offer && !owned && !sticky && !quarantine && !bad && fresh_permitted===1'b1 && selected>=0)begin
         offer<=1;owner<=OwnerBits'(selected);address<=client_address[selected];length<=client_length[selected];beat<=0;
@@ -89,6 +97,14 @@ module tri_oracle_FF_owned_write_v1 #(
   input logic ACK_valid,ACK_error,output logic ACK_ready,
   output logic fault,unowned_response,quiet
 );
+  // Reduction XOR of a packed input is X if any bit is X or Z.
+  // Only simulation can observe these values on a digital interface.
+  function automatic logic simulation_unknown(input logic parity);
+    simulation_unknown = 1'b0;
+    // synthesis translate_off
+    simulation_unknown = $isunknown(parity);
+    // synthesis translate_on
+  endfunction
   localparam int OwnerBits=Clients<2 ? 1:$clog2(Clients);
   logic offer,owned,all_data,quarantine,sticky;
   logic [OwnerBits-1:0] owner;
@@ -109,24 +125,24 @@ module tri_oracle_FF_owned_write_v1 #(
     request_fire=req_valid && req_ready===1'b1;data_fire=data_valid===1'b1 && data_ready===1'b1;
     ACK_fire=ACK_valid===1'b1 && ACK_ready;
     unowned_response=(rst_n===1'b1) && ACK_valid!==1'b0 && (!owned || !all_data);
-    bad=(rst_n===1'b1) && ($isunknown(ACK_valid) || unowned_response ||
-      (offer && ($isunknown(req_ready) || client_valid[owner]!==1'b1 || client_address[owner]!==address || client_length[owner]!==length)) ||
-      (owned && !all_data && ($isunknown(client_data_valid[owner]) ||
-        (client_data_valid[owner]===1'b1 && ($isunknown({data_ready,data,strobe,last}) || strobe!=8'hff || last!==(beat+1==length))))) ||
-      (owned && all_data && $isunknown(client_ACK_ready[owner])) || (ACK_fire && ACK_error!==1'b0));
+    bad=(rst_n===1'b1) && (simulation_unknown(^ACK_valid) || unowned_response ||
+      (offer && (simulation_unknown(^req_ready) || client_valid[owner]!==1'b1 || client_address[owner]!==address || client_length[owner]!==length)) ||
+      (owned && !all_data && (simulation_unknown(^client_data_valid[owner]) ||
+        (client_data_valid[owner]===1'b1 && (simulation_unknown(^{data_ready,data,strobe,last}) || strobe!=8'hff || last!==(beat+1==length))))) ||
+      (owned && all_data && simulation_unknown(^client_ACK_ready[owner])) || (ACK_fire && ACK_error!==1'b0));
     if(!offer && !owned)begin
-      if($isunknown(client_valid))bad=1;
-      if(selected>=0 && ($isunknown({client_address[selected],client_length[selected]}) || client_length[selected]==0 || client_length[selected]>16))bad=1;
+      if(simulation_unknown(^client_valid))bad=1;
+      if(selected>=0 && (simulation_unknown(^{client_address[selected],client_length[selected]}) || client_length[selected]==0 || client_length[selected]>16))bad=1;
     end
     fault=sticky || quarantine || bad;
     quiet=(rst_n===1'b1) && !offer && !owned && !quarantine && ACK_valid===1'b0;
   end
   always_ff @(posedge clk or negedge rst_n)begin
-    if(rst_n===1'b0)begin offer<=0;owned<=0;all_data<=0;quarantine<=0;sticky<=0;owner<=0;address<=0;length<=0;beat<=0;end
+    if(!rst_n)begin offer<=0;owned<=0;all_data<=0;quarantine<=0;sticky<=0;owner<=0;address<=0;length<=0;beat<=0;end
     else begin
       if(bad)sticky<=1;
-      if($isunknown(ACK_valid) || unowned_response || (offer && $isunknown(req_ready)) ||
-        (owned && !all_data && client_data_valid[owner]===1'b1 && $isunknown(data_ready)))quarantine<=1;
+      if(simulation_unknown(^ACK_valid) || unowned_response || (offer && simulation_unknown(^req_ready)) ||
+        (owned && !all_data && client_data_valid[owner]===1'b1 && simulation_unknown(^data_ready)))quarantine<=1;
       if(!offer && !owned && !sticky && !quarantine && !bad && fresh_permitted===1'b1 && selected>=0)begin
         offer<=1;owner<=OwnerBits'(selected);address<=client_address[selected];length<=client_length[selected];beat<=0;
       end

@@ -235,7 +235,7 @@ module tri_oracle_committed_qkv_cache_v1 #(parameter bit FRAME_APPEND=0) (
   );
 
   always_ff @(posedge clk or negedge rst_n)begin
-    if(rst_n===1'b0)begin
+    if(!rst_n)begin
       state<=Idle;read_state<=ReadIdle;fault_q<=0;quarantine_q<=0;done_error<=0;
       tag<=0;generation<=0;last_generation<=0;generation_seen<=0;layer<=0;epoch<=0;tokens<=0;first_slot<=0;
       frame_first_slot<=0;frame_tokens<=0;weight_bytes<=0;
@@ -244,7 +244,10 @@ module tri_oracle_committed_qkv_cache_v1 #(parameter bit FRAME_APPEND=0) (
       read_address<=0;read_buffer<=0;read_beat<=0;read_failed<=0;read_result_error<=0;
       read_result_tag<=0;read_result_generation<=0;read_result_layer<=0;read_result_epoch<=0;
       read_result_head<=0;read_result_slot<=0;read_result_unit<=0;
-    end else if(rst_n!==1'b1)begin fault_q<=1;quarantine_q<=1;end
+    end
+    // synthesis translate_off
+    else if(rst_n!==1'b1)begin fault_q<=1;quarantine_q<=1;end
+    // synthesis translate_on
     else begin
       if(write_fire)begin write_pending<=1;requests<=requests+1'b1;end
       if(write_rsp_fire)begin write_pending<=0;acknowledgments<=acknowledgments+1'b1;end

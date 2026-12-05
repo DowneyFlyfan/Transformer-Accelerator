@@ -16,6 +16,7 @@ module tri_oracle_calibrated_raw32_lane_v1 (
   output logic signed [154:0] exact_sum,
   output logic [154:0] magnitude
 );
+  logic inputs_unknown;
   integer raw_unit_value, base_unit_value;
   integer maximum_decrement_value, lane_decrement_value;
   integer common_value, lane_value, raw_shift, down_shift, down_bound;
@@ -50,8 +51,12 @@ module tri_oracle_calibrated_raw32_lane_v1 (
     down_extended = '0;
     sum_value = '0;
 
-    if (!$isunknown({raw_value, down_value, raw_unit, base_down_unit,
-                     maximum_decrement, lane_decrement, correction_enable})) begin
+    inputs_unknown = 1'b0;
+    // synthesis translate_off
+    inputs_unknown = $isunknown({raw_value, down_value, raw_unit, base_down_unit,
+                     maximum_decrement, lane_decrement, correction_enable});
+    // synthesis translate_on
+    if (!inputs_unknown) begin
       raw_unit_value = $signed(raw_unit);
       base_unit_value = $signed(base_down_unit);
       // Explicit zero extension prevents decrements4..7 becoming negative.

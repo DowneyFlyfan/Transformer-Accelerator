@@ -14,6 +14,6 @@ Verified with Cadence Xcelium:
 
 [Native testbench](verilog/tri_oracle_raw32_residual_commit_tb.sv) · [Protocol controls](verilog/tri_oracle_raw32_residual_protocol_tb.sv) · [Numerical checker](syn/check_tri_oracle_raw32_residual_native.py)
 
-Full-frame feed-forward completion, task accuracy, current mapping and routed timing remain unfinished. Paper performance is unverified.
+Genus mapped the retained-compute subsystem to 2,613,897 cells (7.462 mm²), preserving 20 compute cores and 623 memory macros. At 580 MHz the slow-corner report showed −22 ps slack and 13 combinational loop breakers. Timing closure, whole-chip routing, full-frame feed-forward completion and task accuracy remain open.
 
 Data, memory libraries, build outputs, logs and verification records stay in `.cache/`. Memory models and trained weights must be supplied locally.

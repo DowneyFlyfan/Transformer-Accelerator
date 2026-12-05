@@ -120,7 +120,7 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
     logic [64:0] wend[0:3],iend[0:11],e;
     integer B;
     B=int'(f.common.kept_count)>16 ? 16:int'(f.common.kept_count);
-    bad=$isunknown({f,correction_mode}) || f.common.phase!=1 || f.common.normalization_role!=1 || f.common.source_layer>=22 ||
+    bad=simulation_unknown(^{f,correction_mode}) || f.common.phase!=1 || f.common.normalization_role!=1 || f.common.source_layer>=22 ||
       f.common.kept_count==0 || f.common.kept_count>576 || f.common.input_count!=f.common.kept_count ||
       f.common.target_count!=f.common.kept_count || f.upstream_input_count!=f.common.input_count ||
       11'(f.common.image_start)+11'd575>1023 || 33'(f.common.source_tag)+33'd575>33'hffffffff ||
@@ -182,7 +182,7 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
   function automatic logic valid_batch(input frame_t f,input batch_t b,input logic [9:0] next_rank,
       previous_root,previous_upstream,input logic have_previous);
     logic bad;scalar_policy_t p;logic [32:0] tag_sum;
-    bad=$isunknown(b) || b.start_rank!=next_rank || b.start_rank>=f.common.kept_count ||
+    bad=simulation_unknown(^b) || b.start_rank!=next_rank || b.start_rank>=f.common.kept_count ||
       b.tokens!=(int'(f.common.kept_count)-int'(b.start_rank)>16 ? 5'd16:5'(f.common.kept_count-b.start_rank)) ||
       b.tag!=f.common.source_tag+32'(b.start_rank);
     for(integer t=0;t<16;t++)begin
@@ -218,8 +218,8 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
   // Pure physical-response classification; it cannot feed its own producer.
   always_comb begin
     table_word_max=0;
-    scale_response_bad=$isunknown(rsp_data) || rsp_data[63:48]!==16'd0;
-    if(!$isunknown(rsp_data))begin
+    scale_response_bad=simulation_unknown(^rsp_data) || rsp_data[63:48]!==16'd0;
+    if(!simulation_unknown(^rsp_data))begin
       for(integer k=0;k<16;k++)begin
         if(rsp_data[k*3+:3]>table_word_max)table_word_max=rsp_data[k*3+:3];
         if((state==PeakScaleWait || state==ReplayScaleWait) && rsp_data[k*3+:3]>maximum_decrement)scale_response_bad=1;
@@ -260,16 +260,16 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
     read_fire=req_valid && (req_ready===1'b1);read_response_fire=(rsp_valid===1'b1) && rsp_ready;read_complete=read_response_fire && rsp_last;
     write_fire=write_req_valid && (write_req_ready===1'b1);data_fire=write_data_valid && (write_data_ready===1'b1);ACK_fire=(write_rsp_valid===1'b1) && write_rsp_ready;
     quiet_owned=!read_offer && !read_owned && !write_offer && !write_owned && (rsp_valid===1'b0) && (write_rsp_valid===1'b0);
-    packet_bad=$isunknown({in_tag,in_token,in_start,in_count,in_last}) || in_tag!=saved_batch.tag ||
+    packet_bad=simulation_unknown(^{in_tag,in_token,in_start,in_count,in_last}) || in_tag!=saved_batch.tag ||
       in_token!=expected_token || in_start!=16'(expected_group)*160 ||
       in_count!=(expected_group==12 ? 128:160) || in_last!=(expected_group==12 && expected_token+1==saved_batch.tokens);
-    for(integer k=0;k<160;k++)if(k<int'(in_count) && $isunknown(in_data[k*32+:32]))packet_bad=1;
+    for(integer k=0;k<160;k++)if(k<int'(in_count) && simulation_unknown(^in_data[k*32+:32]))packet_bad=1;
     all_spooled=spool_complete;
     for(integer t=0;t<16;t++)if(t<int'(saved_batch.tokens) && (!metadata_checked[t] || !peak_complete[t] || scratch_acks[t]!=128))all_spooled=0;
     native_input_drained=(rst_n===1'b1) && all_spooled && !poison_q;
     native_bad=(native_done_fire===1'b1) && (!launch_accepted || native_terminal_seen || native_done_error!==1'b0 ||
-      native_done_tag!=saved_batch.tag || !accepted_complete || in_valid!==1'b0 || $isunknown(native_done_tag));
-    metadata_bad=$isunknown(source_metadata) || source_metadata[127:123]!=0 ||
+      native_done_tag!=saved_batch.tag || !accepted_complete || in_valid!==1'b0 || simulation_unknown(^native_done_tag));
+    metadata_bad=simulation_unknown(^source_metadata) || source_metadata[127:123]!=0 ||
       source_metadata[122:107]!=saved_frame.common.source_epoch || source_metadata[106:102]!=saved_frame.common.source_layer ||
       source_metadata[101:92]!=saved_frame.common.image_start+saved_batch.rows[preflight_token].original_root ||
       source_metadata[91:82]!=saved_batch.rows[preflight_token].raw_input_rank ||
@@ -281,15 +281,15 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
     target_metadata={5'd0,saved_frame.common.target_epoch,saved_frame.common.target_layer,
       10'(saved_frame.common.image_start+saved_batch.rows[publish_token].original_root),current_rank,
       saved_batch.rows[publish_token].original_root,selected_unit,selected_epsilon};
-    raw_controls_ambiguous=(state==Idle && ($isunknown(frame_valid) || (frame_valid===1'b1 && $isunknown({owner_held,correction_enable_cfg})))) ||
-      (state==AwaitBatch && $isunknown(batch_valid)) ||
-      (frame_active && $isunknown({in_valid,native_done_fire})) ||
-      ((read_offer && $isunknown(req_ready)) || (write_offer && $isunknown(write_req_ready)) || (write_data_valid && $isunknown(write_data_ready))) ||
-      ((rst_n===1'b1) && $isunknown({rsp_valid,write_rsp_valid,native_done_fire,physical_unowned_response}));
+    raw_controls_ambiguous=(state==Idle && (simulation_unknown(^frame_valid) || (frame_valid===1'b1 && simulation_unknown(^{owner_held,correction_enable_cfg})))) ||
+      (state==AwaitBatch && simulation_unknown(^batch_valid)) ||
+      (frame_active && simulation_unknown(^{in_valid,native_done_fire})) ||
+      ((read_offer && simulation_unknown(^req_ready)) || (write_offer && simulation_unknown(^write_req_ready)) || (write_data_valid && simulation_unknown(^write_data_ready))) ||
+      ((rst_n===1'b1) && simulation_unknown(^{rsp_valid,write_rsp_valid,native_done_fire,physical_unowned_response}));
     response_association_bad=(physical_unowned_response===1'b1) || ((rsp_valid===1'b1) && !read_owned) ||
       ((write_rsp_valid===1'b1) && (!write_owned || !write_all)) ||
       (read_response_fire && rsp_last!==(read_beat+1==read_length));
-    response_payload_bad=(read_response_fire && (rsp_error!==1'b0 || $isunknown({rsp_data,rsp_last}))) ||
+    response_payload_bad=(read_response_fire && (rsp_error!==1'b0 || simulation_unknown(^{rsp_data,rsp_last}))) ||
       (ACK_fire && write_rsp_error!==1'b0);
     // This cone intentionally excludes parent_fault, C status/ready/output and
     // all C-derived health checks. Only independent saved context, native data,
@@ -314,7 +314,7 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
     launch_fire=batch_launch_valid && (batch_launch_ready===1'b1);
     c_quiet=(c_output_valid===1'b0) && (c_read_request_valid===1'b0) && (c_read_response_valid===1'b0) &&
       (c_producer_idle===1'b1) && (c_port_idle===1'b1);
-    c_health_bad=$isunknown({c_idle,c_producer_idle,c_port_idle,c_accepted_rows,c_completed_rows,c_fault,
+    c_health_bad=simulation_unknown(^{c_idle,c_producer_idle,c_port_idle,c_accepted_rows,c_completed_rows,c_fault,
       c_output_valid,c_read_request_valid,c_read_response_valid}) || (c_fault!==1'b0);
     c_status_bad=0;
     if(frame_active && !target_configured)begin
@@ -344,14 +344,14 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
     c_cfg_fire=c_cfg_valid && (c_cfg_ready===1'b1);c_demand_fire=c_demand_valid && (c_demand_ready===1'b1);c_retire_fire=c_retire_valid && (c_retire_ready===1'b1);
     c_output_bad=(c_output_fire===1'b1) && (!c_demand_seen || c_output_valid!==1'b1 || c_strips>=256 ||
       c_output_tag!=current_target_tag || c_output_index!=10'(c_strips) || c_output_count!=8 ||
-      c_output_last!=(c_strips==255) || c_output_error!==1'b0 || $isunknown({c_output_tag,c_output_index,c_output_count,c_output_last}));
-    controls_ambiguous=raw_controls_ambiguous || (state==Idle && $isunknown(frame_valid)) || (state==AwaitBatch && $isunknown(batch_valid)) ||
-      (frame_active && $isunknown({owner_held,external_cancel_q,parent_fault,in_valid,native_done_fire,c_output_fire})) ||
-      ((read_offer && $isunknown(req_ready)) || (write_offer && $isunknown(write_req_ready)) || (write_data_valid && $isunknown(write_data_ready))) ||
-      ((rst_n===1'b1) && $isunknown({rsp_valid,write_rsp_valid,native_done_fire,physical_unowned_response})) ||
-      (launch_offer && $isunknown(batch_launch_ready)) || (c_cfg_offer && $isunknown(c_cfg_ready)) ||
-      (c_demand_offer && $isunknown(c_demand_ready)) || (c_retire_offer && $isunknown(c_retire_ready)) ||
-      (row_done_valid && $isunknown(row_done_ready)) || (batch_done_valid && $isunknown(batch_done_ready)) || (frame_done_valid && $isunknown(frame_done_ready));
+      c_output_last!=(c_strips==255) || c_output_error!==1'b0 || simulation_unknown(^{c_output_tag,c_output_index,c_output_count,c_output_last}));
+    controls_ambiguous=raw_controls_ambiguous || (state==Idle && simulation_unknown(^frame_valid)) || (state==AwaitBatch && simulation_unknown(^batch_valid)) ||
+      (frame_active && simulation_unknown(^{owner_held,external_cancel_q,parent_fault,in_valid,native_done_fire,c_output_fire})) ||
+      ((read_offer && simulation_unknown(^req_ready)) || (write_offer && simulation_unknown(^write_req_ready)) || (write_data_valid && simulation_unknown(^write_data_ready))) ||
+      ((rst_n===1'b1) && simulation_unknown(^{rsp_valid,write_rsp_valid,native_done_fire,physical_unowned_response})) ||
+      (launch_offer && simulation_unknown(^batch_launch_ready)) || (c_cfg_offer && simulation_unknown(^c_cfg_ready)) ||
+      (c_demand_offer && simulation_unknown(^c_demand_ready)) || (c_retire_offer && simulation_unknown(^c_retire_ready)) ||
+      (row_done_valid && simulation_unknown(^row_done_ready)) || (batch_done_valid && simulation_unknown(^batch_done_ready)) || (frame_done_valid && simulation_unknown(^frame_done_ready));
     local_bad=(state==Idle && frame_valid===1'b1 && (frame_bad || c_health_bad || c_accepted_rows!=frame_context.common.kept_count || c_completed_rows!=frame_context.common.kept_count)) ||
       (state==AwaitBatch && batch_valid===1'b1 && batch_bad) ||
       (state==WaitPacket && in_valid===1'b1 && packet_bad) ||
@@ -365,7 +365,7 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
   end
 
   always_ff @(posedge clk or negedge rst_n)begin
-    if(rst_n===1'b0)begin
+    if(!rst_n)begin
       state<=Idle;saved_frame<='0;saved_batch<='0;saved_launch<='0;frame_active<=0;quarantine_q<=0;
       correction_enable_saved<=0;maximum_decrement<=0;scale_word<='0;
       launch_offer<=0;launch_accepted<=0;native_terminal_seen<=0;native_success<=0;accepted_complete<=0;spool_complete<=0;
@@ -399,7 +399,7 @@ module tri_oracle_raw32_residual_commit_frame_v4 (
       if(c_demand_fire)begin c_demand_offer<=0;c_demand_seen<=1;end
       if(c_retire_fire)begin c_retire_offer<=0;target_retired<=1;end
       if(c_output_fire===1'b1 && !c_output_bad)c_strips<=c_strips+1'b1;
-      if(native_done_fire===1'b1 && launch_accepted && !native_terminal_seen && native_done_tag==saved_batch.tag && !$isunknown({native_done_tag,native_done_error}))begin
+      if(native_done_fire===1'b1 && launch_accepted && !native_terminal_seen && native_done_tag==saved_batch.tag && !simulation_unknown(^{native_done_tag,native_done_error}))begin
         native_terminal_seen<=1;
         if(native_done_error===1'b0 && accepted_complete && in_valid===1'b0 && !poison_q && !local_bad && !controls_ambiguous && !response_association_bad)native_success<=1;
       end

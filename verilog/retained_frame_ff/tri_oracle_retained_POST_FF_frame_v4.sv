@@ -152,11 +152,11 @@ module tri_oracle_retained_POST_FF_frame_v4 (
     stage_active=state!=Idle && state!=Stopped;active=stage_active;
     lease_required=selected_q || release_offer;
     idle=rst_n===1'b1 && state==Idle && !poison_q && !selected_q && !release_offer;
-    program_ready=rst_n===1'b1 && state==Idle && !poison_q && external_cancel_q===1'b0 && !$isunknown({program_valid,program_frame});
-    post_cfg_bad=$isunknown({post_raw_base,post_raw_bytes,post_metadata_base,post_metadata_bytes}) ||
+    program_ready=rst_n===1'b1 && state==Idle && !poison_q && external_cancel_q===1'b0 && !simulation_unknown(^{program_valid,program_frame});
+    post_cfg_bad=simulation_unknown(^{post_raw_base,post_raw_bytes,post_metadata_base,post_metadata_bytes}) ||
       post_raw_base!=frame.common.raw_base || post_raw_bytes!=frame.common.raw_bytes ||
       post_metadata_base!=frame.common.metadata_base || post_metadata_bytes!=frame.common.metadata_bytes;
-    post_done_bad=$isunknown({post_done_error,post_done_tag_base,post_done_layer,post_done_epoch,
+    post_done_bad=simulation_unknown(^{post_done_error,post_done_tag_base,post_done_layer,post_done_epoch,
       post_done_count,post_done_code_base,post_done_feature_base,post_done_bundle}) || post_done_error!==1'b0 ||
       post_done_tag_base!=frame.common.source_tag || post_done_layer!=frame.common.source_layer ||
       post_done_epoch!=frame.common.source_epoch || post_done_count!=frame.common.kept_count ||
@@ -167,20 +167,20 @@ module tri_oracle_retained_POST_FF_frame_v4 (
       external_cancel_q===1'b0 && !post_done_bad;
     selected=selected_q;
     root_bad=query_owned && next_size_response.out_valid===1'b1 &&
-      ($isunknown({next_size_response,next_size_out_origin}) || next_size_response.error!==1'b0 ||
+      (simulation_unknown(^{next_size_response,next_size_out_origin}) || next_size_response.error!==1'b0 ||
        next_size_response.out_count==0 || roots_seen>=frame.common.kept_count ||
        next_size_response.out_last!=(roots_seen+1==frame.common.kept_count) ||
        (next_size_response.out_last && multiplicity+20'(next_size_response.out_count)!=576));
-    stage_bad=(state==Idle && program_valid!==1'b0 && $isunknown({program_valid,program_frame})) ||
-      (stage_active && $isunknown({post_cfg_fire,post_done_valid,backend_selected,backend_quiet,strip_fabric_owned})) ||
+    stage_bad=(state==Idle && program_valid!==1'b0 && simulation_unknown(^{program_valid,program_frame})) ||
+      (stage_active && simulation_unknown(^{post_cfg_fire,post_done_valid,backend_selected,backend_quiet,strip_fabric_owned})) ||
       (state==ObservePostCfg && post_cfg_fire===1'b1 && post_cfg_bad) ||
       (state==ObservePostDone && post_done_valid===1'b1 && post_done_bad) || root_bad ||
-      (state==AwaitLease && $isunknown({next_c_response.row_source_error,next_c_response.idle,
+      (state==AwaitLease && simulation_unknown(^{next_c_response.row_source_error,next_c_response.idle,
         next_c_response.producer_idle,next_c_response.port_idle,next_c_response.accepted_rows,next_c_response.completed_rows,
         next_c_response.out_valid,next_c_response.read_request_valid,next_c_response.read_response_valid})) ||
-      (query_offer && $isunknown(next_size_response.query_ready)) ||
-      (query_owned && $isunknown(next_size_response.out_valid)) ||
-      (n_cfg_offer && $isunknown(n_cfg_ready)) || (p_cfg_offer && $isunknown(p_cfg_ready)) ||
+      (query_offer && simulation_unknown(^next_size_response.query_ready)) ||
+      (query_owned && simulation_unknown(^next_size_response.out_valid)) ||
+      (n_cfg_offer && simulation_unknown(^n_cfg_ready)) || (p_cfg_offer && simulation_unknown(^p_cfg_ready)) ||
       (n_done_fire && (n_error!==1'b0 || n_done_tag!=launch.tag)) ||
       (p_done && p_done_ready && (p_error!==1'b0 || p_tag!=launch.tag ||
         p_groups!=12'(176*int'(launch.tokens)) || p_strips!=20'(45056*int'(launch.tokens)) || p_masks!=71)) ||
@@ -278,7 +278,7 @@ module tri_oracle_retained_POST_FF_frame_v4 (
     .ACK_valid(write_rsp_valid),.ACK_error(write_rsp_error),.ACK_ready(write_rsp_ready),.fault(wr_fault),.unowned_response(wr_unowned),.quiet(wr_quiet));
 
   always_ff @(posedge clk or negedge rst_n)begin
-    if(rst_n===1'b0)begin
+    if(!rst_n)begin
       state<=Idle;frame<='0;launch<='0;selected_q<=0;release_offer<=0;cfg_seen<=0;post_seen<=0;completion_ACK_seen<=0;
       query_offer<=0;query_owned<=0;query_complete<=0;roots_seen<=0;multiplicity<=0;
       adapter_cfg_offer<=0;consumer_frame_offer<=0;batch_start<=0;batch_tokens<=0;

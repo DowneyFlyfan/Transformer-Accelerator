@@ -153,7 +153,7 @@ module tri_oracle_post_feature_prediction_batch_v1 (
       (65'(cfg_batch.start_rank)+65'(cfg_batch.tokens))*65'd768-65'd1;
     gate_required_last={1'b0,cfg_frame.gate_sign_base}+65'd1441791;
     up_required_last={1'b0,cfg_frame.up_sign_base}+65'd1441791;
-    cfg_bad=$isunknown({cfg_frame,cfg_batch,cfg_archive_committed}) ||
+    cfg_bad=simulation_unknown(^{cfg_frame,cfg_batch,cfg_archive_committed}) ||
       cfg_frame.common.normalization_role!=1 || cfg_frame.common.phase!=1 ||
       cfg_frame.common.source_layer>=22 || cfg_frame.common.kept_count==0 ||
       cfg_frame.common.kept_count>576 || cfg_frame.common.input_count!=cfg_frame.common.kept_count || cfg_frame.common.input_count==0 ||
@@ -184,12 +184,12 @@ module tri_oracle_post_feature_prediction_batch_v1 (
     end
 
     // The backend load/command owner mux DOES NOT grant these predictor ports.
-    controls_unknown=$isunknown({abort_valid,owner_held,strip_fabric_owned,cfg_valid,req_ready,rsp_valid,mask_ready,done_ready});
-    bus_ambiguous=(bus_state==BusOffer && $isunknown(req_ready)) ||
+    controls_unknown=simulation_unknown(^{abort_valid,owner_held,strip_fabric_owned,cfg_valid,req_ready,rsp_valid,mask_ready,done_ready});
+    bus_ambiguous=(bus_state==BusOffer && simulation_unknown(^req_ready)) ||
       (bus_state==BusOwned && rsp_valid!==1'b0 &&
-       $isunknown({rsp_valid,rsp_last,rsp_error,rsp_data}));
-    predictor_ambiguous=job_active && ($isunknown(strip_response[111:110]) ||
-      (strip_response[110]===1'b1 && $isunknown(strip_response[109:0])));
+       simulation_unknown(^{rsp_valid,rsp_last,rsp_error,rsp_data}));
+    predictor_ambiguous=job_active && (simulation_unknown(^strip_response[111:110]) ||
+      (strip_response[110]===1'b1 && simulation_unknown(^strip_response[109:0])));
     external_fault=job_active && (abort_valid!==1'b0 || owner_held!==1'b1 ||
       strip_fabric_owned!==1'b1 || controls_unknown || bus_ambiguous || predictor_ambiguous);
     cfg_ready=rst_n && state==Idle && !job_active && !fault_latched && !bus_quarantined &&
@@ -248,7 +248,7 @@ module tri_oracle_post_feature_prediction_batch_v1 (
     p_done_fire=p_done && p_done_ready;
 
     fault_now=(state==Idle && cfg_valid!==1'b0 &&
-      $isunknown({cfg_valid,owner_held,strip_fabric_owned,abort_valid,cfg_archive_committed})) ||
+      simulation_unknown(^{cfg_valid,owner_held,strip_fabric_owned,abort_valid,cfg_archive_committed})) ||
       external_fault || bus_unexpected || predictor_unexpected || bus_response_bad ||
       (cfg_fire && cfg_bad) || (r_fire && !r_good) || (r_done && reader_started && !r_done_good) ||
       f_bad || result_bad || p_done_bad;

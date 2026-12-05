@@ -130,6 +130,15 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
     output logic feature_rsp_ready,
     input logic feature_rsp_error
 );
+  // Reduction XOR of a packed input is X if any bit is X or Z.
+  // Only simulation can observe these values on a digital interface.
+  function automatic logic simulation_unknown(input logic parity);
+    simulation_unknown = 1'b0;
+    // synthesis translate_off
+    simulation_unknown = $isunknown(parity);
+    // synthesis translate_on
+  endfunction
+
   logic next_c_granted, next_c_used, next_c_frame_started, next_c_retired_seen;
   logic next_c_cfg_offer, next_c_row_offer, next_c_retire_offer;
   logic next_c_cfg_just_fired, next_c_row_just_fired, next_c_retire_just_fired;
@@ -603,7 +612,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
     // The parent binds ownership and retained image geometry. The SAME C
     // validates its generic tag/layer/epoch/address envelope and row metadata.
     // Do not turn prototype epoch2/layer1 into an FF publication policy.
-    return $isunknown(q[541:76]) || q.cfg_new_image !== 1'b0 ||
+    return simulation_unknown(^q[541:76]) || q.cfg_new_image !== 1'b0 ||
       q.cfg_input_rows != saved_kept_rows || q.cfg_input_rows == 0 || q.cfg_input_rows > 576 ||
       q.cfg_image_start != saved_image_start;
   endfunction
@@ -615,7 +624,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
     next_c_authority = (post_reserved === 1'b1) && (post_handoff_seen === 1'b1) &&
       (phase === PostNext) && (store_context_owned === 1'b1);
     next_c_cfg_bad = next_c_configuration_bad(next_c_request);
-    next_c_row_bad = $isunknown(next_c_request[74:2]) ||
+    next_c_row_bad = simulation_unknown(^next_c_request[74:2]) ||
       next_c_request.row_request_input_rank != src_accepted_rows ||
       next_c_request.row_request_input_rank >= next_c_configured_rows ||
       next_c_request.row_request_original_root >= 576 ||
@@ -638,7 +647,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
     // from an unknown phase, lease or transfer-control value.
     next_c_fault_now = 1'b0;
     if (post_reserved !== 1'b0 || next_c_granted) begin
-      if ($isunknown({post_reserved,phase,post_handoff_seen,saved_kept_rows,saved_image_start,
+      if (simulation_unknown(^{post_reserved,phase,post_handoff_seen,saved_kept_rows,saved_image_start,
                       saved_epoch,saved_layer,next_release_valid}) ||
           (store_context_owned !== 1'b1) || (abort_valid !== 1'b0) ||
           (pre_epoch_fault !== 1'b0) || (src_row_source_error !== 1'b0) ||
@@ -646,7 +655,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
         next_c_fault_now = 1'b1;
     end
     if (next_c_check_controls &&
-        $isunknown({new_grant_permitted,next_c_request.selected,next_c_request.abort_valid,
+        simulation_unknown(^{new_grant_permitted,next_c_request.selected,next_c_request.abort_valid,
           next_c_request.cfg_valid,next_c_request.row_request_valid,
           next_c_request.out_ready,next_c_request.retire_valid}))
       next_c_fault_now = 1'b1;
@@ -662,16 +671,16 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
       if ((next_c_request.selected !== 1'b1) &&
           !(next_c_can_relinquish && (next_c_request.selected === 1'b0)))
         next_c_fault_now = 1'b1;
-      if ($isunknown({src_cfg_ready,src_row_request_ready,src_retire_ready,
+      if (simulation_unknown(^{src_cfg_ready,src_row_request_ready,src_retire_ready,
           src_out_valid,src_producer_idle,src_port_idle,src_idle,
           src_accepted_rows,src_completed_rows,read_req_valid,read_rsp_valid,read_rsp_ready}))
         next_c_fault_now = 1'b1;
       if ((read_req_valid === 1'b1) &&
-          $isunknown({read_req_address,read_req_length,read_req_ready})) next_c_fault_now = 1'b1;
-      if ((read_rsp_valid === 1'b1) && $isunknown({read_rsp_last,read_rsp_error,read_rsp_data}))
+          simulation_unknown(^{read_req_address,read_req_length,read_req_ready})) next_c_fault_now = 1'b1;
+      if ((read_rsp_valid === 1'b1) && simulation_unknown(^{read_rsp_last,read_rsp_error,read_rsp_data}))
         next_c_fault_now = 1'b1;
       if ((src_out_valid === 1'b1) && (src_out_error !== 1'b0)) next_c_fault_now = 1'b1;
-      if ((src_out_valid === 1'b1) && $isunknown({src_out_last,src_out_error,
+      if ((src_out_valid === 1'b1) && simulation_unknown(^{src_out_last,src_out_error,
           src_out_tag,src_out_index,src_out_count,src_out_activation,src_out_exponent,
           src_out_outlier_mask,src_out_outlier_negative,src_out_normalized_negative}))
         next_c_fault_now = 1'b1;

@@ -88,8 +88,10 @@ module tri_oracle_attention_post_qkv_path_v1 #(parameter bit FRAME_APPEND=0) (
   // Four-state errors missed by the legacy arithmetic controller invalidate the
   // entire cache generation; they cannot become a committed membership claim.
   always_ff @(posedge clk or negedge rst_n)begin
-    if(rst_n===1'b0)begin producer_active<=0;producer_fault_q<=0;end
+    if(!rst_n)begin producer_active<=0;producer_fault_q<=0;end
+    // synthesis translate_off
     else if(rst_n!==1'b1)producer_fault_q<=1;
+    // synthesis translate_on
     else begin
       if(producer_cfg_valid && producer_cfg_ready)producer_active<=1;
       if(source_done_valid && source_done_ready)producer_active<=0;

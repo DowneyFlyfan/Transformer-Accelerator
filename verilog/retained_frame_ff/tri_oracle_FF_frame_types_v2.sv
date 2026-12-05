@@ -37,4 +37,12 @@ package tri_oracle_FF_frame_types_v2;
     logic [31:0] activation_stride;
     logic [95:0] gate_shifts,up_shifts,down_shifts;
   } native_cfg_t;
+  // Reduction XOR of a packed input is X if any bit is X or Z.
+  // Only simulation can observe these values on a digital interface.
+  function automatic logic simulation_unknown(input logic parity);
+    simulation_unknown = 1'b0;
+    // synthesis translate_off
+    simulation_unknown = $isunknown(parity);
+    // synthesis translate_on
+  endfunction
 endpackage
