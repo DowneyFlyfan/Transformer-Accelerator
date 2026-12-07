@@ -4,6 +4,7 @@
 # Outputs stay in this directory. The existing project job launcher owns the
 # experiment registration, host resource checks, completion and cleanup.
 set script_dir [file dirname [file normalize [info script]]]
+source [file join $script_dir tri_oracle_check_cluster_topology.tcl]
 set root [file dirname $script_dir]
 set manifest [file join $script_dir tri_oracle_retained_compute_inputs.sha256]
 set out [pwd]
@@ -286,6 +287,7 @@ proc run {} {
             elaborate_candidate $libraries
             require_resolved elaboration.rpt
             record_candidate elaborated_hierarchy.rpt
+            tri_oracle_check_cluster_topology elaborated_clusters.rpt
             verify_clock
             save_checkpoint elaborated
         }
@@ -293,6 +295,7 @@ proc run {} {
     if {$stage ne "fresh"} {
         require_resolved restored_check.rpt
         record_candidate restored_hierarchy.rpt
+        if {$stage eq "elaborated"} {tri_oracle_check_cluster_topology restored_clusters.rpt}
         verify_clock
     }
     synthesis_policy
