@@ -55,7 +55,8 @@ module tri_oracle_raw32_frame_source_v1 (
     output logic port_idle,
     output logic idle,
     output logic [9:0] accepted_rows,
-    output logic [9:0] completed_rows
+    output logic [9:0] completed_rows,
+    output logic frame_idle
 );
 
   localparam int unsigned RowStrips = 256;
@@ -187,8 +188,8 @@ module tri_oracle_raw32_frame_source_v1 (
       state != ProtocolQuarantine;
     retire_ready = rst_n && frame_active && producer_idle;
     retire_fire = retire_valid && retire_ready;
-    idle = rst_n && state == Idle && !frame_active && producer_idle && !cfg_valid &&
-      !row_request_valid && !retire_valid;
+    frame_idle = rst_n && state == Idle && !frame_active && producer_idle;
+    idle = frame_idle && !cfg_valid && !row_request_valid && !retire_valid;
   end
 
   tri_oracle_memory_input_normalizer_wide_v1 row (

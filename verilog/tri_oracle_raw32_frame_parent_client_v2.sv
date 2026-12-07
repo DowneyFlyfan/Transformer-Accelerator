@@ -150,7 +150,7 @@ module tri_oracle_raw32_frame_parent_client_v2 (
   logic [63:0] envelope_base, envelope_last;
   logic [32:0] tag_last;
   logic [10:0] last_position;
-  logic configuration_legal, admission_quiet, frame_offer, cfg_fire;
+  logic configuration_legal, admission_quiet, frame_port_available, cfg_fire;
   logic children_cfg_valid, source_cfg_ready, child_cfg_ready;
   logic frame_port_granted, bridge_abort, fault_now;
   logic child_done_ready, child_done_valid, child_done_error, child_done_fire;
@@ -218,15 +218,17 @@ module tri_oracle_raw32_frame_parent_client_v2 (
       envelope_span != 0 && !envelope_span[64] &&
       (envelope_last < cfg_compact_output_base || output_last < {1'b0,envelope_base});
 
-    frame_offer = rst_n && cfg_valid && !frame_active && !done_valid &&
+    // The compactor may inspect the free port before a configuration is offered.
+    // Physical memory transfers still require the registered OwnerCompactor.
+    frame_port_available = !frame_active && !done_valid &&
       !epoch_fault_latched && physical_owner == OwnerNone && !physical_acquired && !abort_valid;
-    frame_port_granted = rst_n && (physical_owner == OwnerCompactor || frame_offer);
+    frame_port_granted = rst_n && (physical_owner == OwnerCompactor || frame_port_available);
     admission_quiet = rst_n && !frame_active && !done_valid && !epoch_fault_latched &&
       physical_owner == OwnerNone && !physical_acquired && !store_context_owned &&
       !store_response_pending && !store_rsp_valid && !vector_rsp_valid && !read_rsp_valid &&
       !abort_valid && !source_error && source_cfg_ready && source_port_idle && !normalized_valid;
     // Invalid configurations produce a local error without starting either child.
-    cfg_ready = admission_quiet && (!configuration_legal || child_cfg_ready);
+    cfg_ready = admission_quiet && (!configuration_legal || (cfg_valid && child_cfg_ready));
     cfg_fire = cfg_valid && cfg_ready;
     children_cfg_valid = cfg_fire && configuration_legal;
 

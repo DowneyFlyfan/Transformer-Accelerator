@@ -231,6 +231,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
   logic src_port_idle;
   logic pre_c_idle;
   logic src_idle;
+  logic src_frame_idle;
   logic [9:0] pre_c_accepted_rows;
   logic [9:0] src_accepted_rows;
   logic [9:0] pre_c_completed_rows;
@@ -250,7 +251,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
   logic vector_pending, next_quarantined, vector_quarantined;
   logic pre_success_seen, pre_retired_seen, post_retired_seen, post_reserved;
   logic post_handoff_seen, external_offer, external_size_offer;
-  logic post_fault_latched, post_fault_now, post_configuration_bad;
+  logic post_fault_latched, post_fault_now, post_fault_for_admission, post_configuration_bad;
   logic post_cfg_fire, pre_cfg_valid, pre_cfg_ready, pre_abort_valid;
   logic pre_epoch_fault, pre_port_idle, pre_idle, pre_next_release_ready;
   logic pre_next_release_valid, pre_next_req_valid, pre_next_req_write;
@@ -495,6 +496,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
     .producer_idle(src_producer_idle),
     .port_idle(src_port_idle),
     .idle(src_idle),
+    .frame_idle(src_frame_idle),
     .accepted_rows(src_accepted_rows),
     .completed_rows(src_completed_rows),
     .read_req_valid(read_req_valid),
@@ -604,8 +606,11 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
   assign source_row_quiet = src_producer_idle && src_port_idle && !src_out_valid &&
     !read_req_valid && !read_rsp_valid;
   assign post_source_quiet = src_idle && source_row_quiet && !src_retire_valid;
-  assign post_restore_quiet = post_retired_seen && post_source_quiet &&
-    (phase == PostHeld || phase == PostNext) && !post_fault_latched;
+  // Neither held phase issues a POST source offer. While Next owns the source,
+  // only its three registered offers can keep a retired frame busy.
+  assign post_restore_quiet = post_retired_seen && src_frame_idle && source_row_quiet &&
+    (phase == PostHeld || phase == PostNext) && !post_fault_latched &&
+    !(next_c_granted && (next_c_cfg_offer || next_c_row_offer || next_c_retire_offer));
 
   function automatic logic next_c_configuration_bad(
       input tri_oracle_next_c_types_v1::request_t q);
@@ -635,7 +640,7 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
     next_c_full_frame = next_c_frame_started &&
       (src_accepted_rows === next_c_configured_rows) &&
       (src_completed_rows === next_c_configured_rows);
-    next_c_can_relinquish = next_c_retired_seen && post_source_quiet &&
+    next_c_can_relinquish = next_c_retired_seen && src_frame_idle && source_row_quiet &&
       !next_c_cfg_offer && !next_c_row_offer && !next_c_retire_offer &&
       (next_c_request.cfg_valid === 1'b0) &&
       (next_c_request.row_request_valid === 1'b0) &&
@@ -865,22 +870,24 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
       feature_acknowledged_lines == 12;
     row_status_bad = (writer_done_valid && writer_done_error) ||
       (feature_done_valid && feature_done_error) ||
-      (writer_done_valid && feature_done_valid && !row_status_good) ||
-      (phase == RowAcknowledge && writer_idle && feature_idle && source_row_quiet &&
-       (src_accepted_rows != post_rank + 10'd1 || src_completed_rows != post_rank + 10'd1));
-    post_fault_now = next_c_fault_latched || next_c_fault_now ||
+      (writer_done_valid && feature_done_valid && !row_status_good);
+    post_fault_for_admission = next_c_fault_latched || next_c_fault_now ||
       (post_reserved && (abort_valid || pre_epoch_fault ||
       !store_context_owned || src_row_source_error || writer_epoch_fault || feature_epoch_fault ||
       row_status_bad || next_quarantined || vector_quarantined ||
       unexpected_next_response || unexpected_vector_response)) ||
-      (post_cfg_fire && post_configuration_bad) ||
       (next_response_fire && next_owner == NextDescriptor && descriptor_bad) ||
       (phase == WaitPostQuiet && post_retired_seen &&
        (src_accepted_rows != saved_kept_rows || src_completed_rows != saved_kept_rows));
+    // Both clients mask idle during a configuration offer. Their acknowledge-phase
+    // count check can raise a fault immediately without feeding that offer back.
+    post_fault_now = post_fault_for_admission ||
+      (post_reserved && phase == RowAcknowledge && writer_idle && feature_idle && source_row_quiet &&
+       (src_accepted_rows != post_rank + 10'd1 || src_completed_rows != post_rank + 10'd1));
 
     // All three row clients accept on one edge. Ready predicates are genuine,
     // independent of these internal valid pulses; no fake ready/cancellation.
-    row_admit = rst_n && phase == RowAdmit && !post_fault_latched && !post_fault_now &&
+    row_admit = rst_n && phase == RowAdmit && !post_fault_latched && !post_fault_for_admission &&
       src_row_request_ready && writer_cfg_ready && feature_cfg_ready;
     writer_cfg_valid = row_admit;
     feature_cfg_valid = row_admit;
@@ -1167,6 +1174,9 @@ module tri_oracle_pre_post_normalizer_frame_next_c_fenced_v1 (
 
       case (phase)
         PreRun: if (post_cfg_fire) begin
+          // Commit a bad descriptor on its acceptance edge. An immediate
+          // fault here would cancel the parent's offer through stop_new.
+          if (post_configuration_bad) post_fault_latched <= 1;
           post_reserved <= 1;
           post_retired_seen <= 0;
           saved_post_tag_base <= post_cfg_tag_base;
