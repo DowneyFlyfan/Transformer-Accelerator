@@ -1,5 +1,6 @@
 # From a new output directory under the project's .cache, in the 80-processor
-# pxie1 Cadence container: genus -batch -no_gui -files <project>/syn/tri_oracle_synthesize_retained_compute.tcl
+# pxie1 Cadence container, run python3 <project>/syn/run_genus_supervised.py --
+# genus -batch -no_gui -files <project>/syn/tri_oracle_synthesize_retained_compute.tcl >console.log 2>&1.
 # To continue a verified run, export TRI_GENUS_CHECKPOINT=/path/to/<stage>.db.
 # Outputs stay in this directory. The existing project job launcher owns the
 # experiment registration, host resource checks, completion and cleanup.
@@ -29,7 +30,7 @@ proc signature {stage} {
     if {$stage ne "elaborated"} {
         lappend ingredients [info body synthesis_policy]
         foreach {name command} $logic_stages {
-            lappend ingredients $command
+            lappend ingredients $command [stage_policy $name]
             if {$name eq $stage} {break}
         }
     }
@@ -83,25 +84,105 @@ proc elaborate_candidate {libraries} {
     set_false_path -from [get_ports rst_n]
 }
 
-proc synthesis_policy {} {
-    set_db auto_ungroup none
-    set cpu_count [exec nproc]
-    if {$cpu_count != 80} {error "Expected 80 available processors, found $cpu_count"}
-    set_db partition_based_synthesis false
-    set_db auto_partition false
-    set_db auto_super_thread false
-    set_db super_thread_servers {}
-    set_db max_cpus_per_server $cpu_count
-    set policy [open resource_policy.rpt w]
-    foreach {attribute expected} [list max_cpus_per_server $cpu_count partition_based_synthesis false auto_partition false auto_super_thread false super_thread_servers {}] {
+# Keep the 80 local workers available to native operations in all stages. Avoid
+# partition assembly, which failed on the integrated clock pin during syn_generic.
+proc stage_policy {stage} {
+    if {$stage ni {generic mapped optimized}} {error "Unknown synthesis stage: $stage"}
+    return [list partition_based_synthesis false auto_partition false pbs_mim_flow false \
+        auto_super_thread false super_thread_servers localhost max_cpus_per_server 80 auto_ungroup none]
+}
+
+proc synthesis_policy {stage phase} {
+    set policy [open resource_policy.rpt a]
+    foreach {attribute expected} [stage_policy $stage] {
+        set_db $attribute $expected
         set actual [get_db / .$attribute]
-        puts $policy [list $attribute $actual]
+        puts $policy [list $phase $attribute $actual]
         if {$actual ne $expected} {
             close $policy
             error "Unexpected restored resource policy $attribute=$actual (expected $expected)"
         }
     }
     close $policy
+}
+
+proc verify_workers {libraries} {
+    # Spawned workers resolve the Liberty names stored in the checkpoint
+    # from the working directory where synthesis runs.
+    file mkdir lib
+    foreach library $libraries {
+        set local [file join lib [file tail $library]]
+        if {![file exists $local]} {file link -symbolic $local $library}
+        if {[digest $local] ne [digest $library]} {error "Worker library differs: $local"}
+    }
+    redirect -msg -stderr -tee worker_test.rpt {test_super_thread_servers}
+    set report [file_text worker_test.rpt]
+    if {![regexp -line {^\s*:\s*80 out of 80 super thread servers are launched\.} $report]
+        || ![regexp {\[ST-124\]} $report]
+        || [regexp -nocase {\[(ST-113|LBR-68|FILE-100|TUI-24)\]|broken pipe} $report]} {
+        error "Genus worker startup failed; see worker_test.rpt"
+    }
+}
+
+proc verify_stage_feedback {stage} {
+    global top
+    redirect -msg -stderr -tee ${stage}_path.rpt {report_timing -max_paths 1}
+    redirect -msg -stderr -tee ${stage}_intent.rpt {check_timing_intent -verbose}
+    set timing [file_text ${stage}_path.rpt]
+    set intent [file_text ${stage}_intent.rpt]
+    if {![regexp -line {^\s*Startpoint:\s*\S+} $timing]
+        || ![regexp -line {^\s*Endpoint:\s*\S+} $timing]
+        || ![regexp -line {^\s*Module:\s*(\S+)\s*$} $intent -> design] || $design ne $top
+        || ![regexp -line {^\s*Loop-breaking cells for combinational feedback\s+0\s*$} $intent]
+        || [regexp {\[TIM-20\]} $timing] || [llength [get_db insts -if {.name == *cdn_loop_breaker*}]]} {
+        error "Unqualified $stage timing graph; see ${stage}_path.rpt and ${stage}_intent.rpt"
+    }
+}
+
+proc qualified_elaboration {checkpoint} {
+    global manifest out
+    # Independent elaboration writes this input-by-input provenance before
+    # running direct and cold-reload timing checks in separate processes.
+    exec python3 -c {
+import hashlib, json, sys
+from pathlib import Path
+db, manifest, bundle = map(Path, sys.argv[1:])
+run = db.parent.parent
+receipt = json.loads((run / 'terminal.json').read_bytes())
+def digest(path):
+    with path.open('rb') as stream:
+        h = hashlib.sha256()
+        for block in iter(lambda: stream.read(2**20), b''):
+            h.update(block)
+        return h.hexdigest()
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+require(not receipt['errors'] and receipt['controller_feedback']['passed'] is True, 'Unqualified controller')
+checkpoint_digest = digest(db)
+require(checkpoint_digest == receipt['new_db_sha256'] == receipt['artifacts']['work/candidate_elaborated.db'],
+        'Elaboration checkpoint differs')
+provenance = db.parent / 'candidate_provenance.rpt'
+require(digest(provenance) == receipt['artifacts']['work/candidate_provenance.rpt'], 'Changed provenance')
+expected = {}
+libraries = []
+for row in manifest.read_text().splitlines():
+    sha, name = row.split('  ', 1)
+    if name.startswith('.cache/physical/'):
+        name = 'lib/' + Path(name).name
+        libraries.append(name)
+    expected[name] = sha
+expected['sources.sv'] = digest(bundle)
+library_script = run / 'candidate' / 'libraries.tcl'
+expected['libraries.tcl'] = digest(library_script)
+require(library_script.read_text().split() == ['set','target_libs','[list'] +
+        ['{' + name + '}' + (']' if i == 6 else '') for i,name in enumerate(libraries)],
+        'Library set or read order differs')
+lines = provenance.read_text().splitlines()
+wanted = ['input ' + name + ' ' + sha for name,sha in expected.items()]
+wanted.append('checkpoint candidate_elaborated.db ' + checkpoint_digest)
+require(len(expected) == 117 and sorted(lines) == sorted(wanted), 'Elaborated inputs differ from current inputs')
+    } $checkpoint $manifest [file join $out sources.sv]
 }
 
 proc require_resolved {report} {
@@ -191,11 +272,86 @@ proc verify_clock {} {
 
 set logic_stages {generic syn_generic mapped syn_map optimized syn_opt}
 
-proc save_checkpoint {stage} {
-    write_db $stage.db
-    set receipt [open $stage.db.identity {WRONLY CREAT EXCL}]
+proc write_pending_checkpoint {stage} {
+    write_db $stage.pending.db
+    if {![file isfile $stage.pending.db] || [file size $stage.pending.db] == 0} {
+        error "No completed database from write_db for $stage"
+    }
+    file rename $stage.pending.db $stage.db
+    set receipt [open $stage.db.pending {WRONLY CREAT EXCL}]
     puts $receipt [list $stage [digest $stage.db] [signature $stage]]
     close $receipt
+}
+
+proc qualify_checkpoint {stage} {
+    file rename $stage.db.pending $stage.db.identity
+}
+
+proc transform_stage {stage command} {
+    global logic_stages top
+    if {![dict exists $logic_stages $stage] || [dict get $logic_stages $stage] ne $command} {
+        error "Unexpected synthesis command $command for $stage"
+    }
+    # The supervisor copies the process's merged stdout and stderr to console.log.
+    # Keep the transform outside Genus redirect; the previous run stalled after
+    # the generic metrics banner without returning a qualified checkpoint.
+    set offset [file size console.log]
+    set begin_marker [list TRI_GENUS_STAGE_BEGIN $stage $top]
+    set return_marker [list TRI_GENUS_STAGE_RETURN $stage]
+    puts $begin_marker
+    flush stdout
+    $command
+    puts $return_marker
+    flush stdout
+    write_pending_checkpoint $stage
+
+    # Read only this invocation's bounded transcript. The two exact markers
+    # distinguish native messages from Tcl command echoes and earlier stages.
+    exec python3 -B -c {
+import re, sys, time
+from pathlib import Path
+offset, begin_marker, return_marker, output = sys.argv[1:]
+begin = begin_marker.encode()
+end = return_marker.encode()
+bad = re.compile(rb'\[(SYNTH-3|TIM-122|TIM-20)\]')
+with open('console.log', 'rb') as log, Path(output).open('xb') as stage_log:
+    log.seek(int(offset))
+    started = False
+    rows = 0
+    first_error = None
+    fragment = b''
+    deadline = time.monotonic() + 30
+    while True:
+        chunk = log.readline()
+        if not chunk:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Missing stage boundary in console.log: ' + begin_marker)
+            time.sleep(0.05)
+            continue
+        fragment += chunk
+        if not fragment.endswith(b'\n'):
+            continue
+        line, fragment = fragment, b''
+        text = line.rstrip(b'\r\n')
+        if text == begin:
+            if started:
+                raise RuntimeError('Duplicate start marker: ' + begin_marker)
+            started = True
+        elif text == end:
+            if not started or not rows:
+                raise RuntimeError('Missing native stage output: ' + begin_marker)
+            break
+        elif started:
+            stage_log.write(line)
+            if text.strip():
+                rows += 1
+            if first_error is None and bad.search(line):
+                first_error = text.decode(errors='replace')
+    if first_error is not None:
+        raise RuntimeError(output + ': ' + first_error)
+    } $offset $begin_marker $return_marker ${stage}.native.log
+    verify_stage_feedback $stage
+    qualify_checkpoint $stage
 }
 
 proc restore_checkpoint {checkpoint stage libraries} {
@@ -208,18 +364,24 @@ proc restore_checkpoint {checkpoint stage libraries} {
         mapped     {ad8c15d32dcd38b420d71ea7b855fbaabd820e73d786bfa14469f0042a24e45e e534093b97739b823b0247943b250e45936179c5c0184444eae70a1e87dfe14e}
         optimized  {a598395f0742cc3484c5069831b5672942e8e644d275802e9c804a1b520546a5 91691a02a891d30d5cf3ca22847acfa31299baa73e431f74ea3d17cd6a54e4e9}
     }
-    set actual [list $stage [digest $checkpoint] [signature $stage]]
-    if {[file isfile $checkpoint.identity]} {
-        set expected [string trim [file_text $checkpoint.identity]]
+    if {[file tail $checkpoint] eq "candidate_elaborated.db"} {
+        qualified_elaboration $checkpoint
     } else {
-        set expected [list $stage {*}[dict get $historical $stage]]
-        foreach lib $libraries {
-            # Genus resolves the original "lib/" paths relative to the restore directory.
-            set archived [file join [file dirname $checkpoint] lib [file tail $lib]]
-            if {[digest $archived] ne [digest $lib]} {error "Archived library differs: $archived"}
+        set actual [list $stage [digest $checkpoint] [signature $stage]]
+        if {[file exists $checkpoint.pending]} {
+            error "Checkpoint has not passed stage qualification: $checkpoint"
+        } elseif {[file isfile $checkpoint.identity]} {
+            set expected [string trim [file_text $checkpoint.identity]]
+        } else {
+            set expected [list $stage {*}[dict get $historical $stage]]
+            if {$actual ne $expected} {error "Missing qualified checkpoint identity: $checkpoint"}
+            foreach lib $libraries {
+                set archived [file join [file dirname $checkpoint] lib [file tail $lib]]
+                if {[digest $archived] ne [digest $lib]} {error "Archived library differs: $archived"}
+            }
         }
+        if {$actual ne $expected} {error "Checkpoint or synthesis input mismatch: $checkpoint"}
     }
-    if {$actual ne $expected} {error "Checkpoint or synthesis input mismatch: $checkpoint"}
     cd [file dirname $checkpoint]
     read_db $checkpoint
     cd $out
@@ -243,6 +405,10 @@ proc counters {} {
 proc measured {stage commands} {
     lassign [counters] start cpu_start memory_start
     if {$memory_start ne "max"} {error "Container memory limit is $memory_start"}
+    # The external supervisor can collect a failed stage if Genus never returns.
+    set entry [open stage_entries.tsv a]
+    puts $entry [join [list $stage $start $cpu_start $memory_start] "\t"]
+    close $entry
     set status [catch {uplevel 1 $commands} value options]
     lassign [counters] end cpu_end memory_end
     set elapsed [expr {$end - $start}]
@@ -274,10 +440,12 @@ proc run {} {
     close $report
     set_db fail_on_error_mesg true
     set libraries [read_sources]
+    synthesis_policy generic before_read
     set stage fresh
     if {[info exists ::env(TRI_GENUS_CHECKPOINT)]} {
         set checkpoint [file normalize $::env(TRI_GENUS_CHECKPOINT)]
         set stage [file rootname [file tail $checkpoint]]
+        if {$stage eq "candidate_elaborated"} {set stage elaborated}
         if {$stage ni {elaborated generic mapped optimized} || [file extension $checkpoint] ne ".db"} {
             error "Unrecognized synthesis checkpoint: $checkpoint"
         }
@@ -289,7 +457,8 @@ proc run {} {
             record_candidate elaborated_hierarchy.rpt
             tri_oracle_check_cluster_topology elaborated_clusters.rpt
             verify_clock
-            save_checkpoint elaborated
+            write_pending_checkpoint elaborated
+            qualify_checkpoint elaborated
         }
     }
     if {$stage ne "fresh"} {
@@ -298,13 +467,19 @@ proc run {} {
         if {$stage eq "elaborated"} {tri_oracle_check_cluster_topology restored_clusters.rpt}
         verify_clock
     }
-    synthesis_policy
+    synthesis_policy generic after_read
+    if {$stage ne "fresh"} {verify_stage_feedback restored}
     set order {fresh elaborated generic mapped optimized}
+    set workers_checked 0
     foreach {target command} $logic_stages {
         if {[lsearch -exact $order $stage] >= [lsearch -exact $order $target]} {continue}
         measured $target {
-            $command
-            save_checkpoint $target
+            synthesis_policy $target $target
+            if {!$workers_checked} {
+                verify_workers $libraries
+                set workers_checked 1
+            }
+            transform_stage $target $command
         }
     }
     measured reports {
@@ -324,6 +499,7 @@ proc run {} {
     puts "SYNTHESIS_MAPPED_OK"
 }
 
+if {[info exists ::tri_oracle_load_genus_procs] && $::tri_oracle_load_genus_procs eq "1"} {return}
 if {[catch {run} message options]} {
     puts stderr [dict get $options -errorinfo]
     exit 1
