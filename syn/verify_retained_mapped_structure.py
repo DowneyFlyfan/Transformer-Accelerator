@@ -101,18 +101,39 @@ def compiler_geometry(manifest, expected_masters):
     return sizes, pins
 
 
-def verify(receipt_path, manifest_path, host):
+def verify(receipt_path, manifest_path, host, prior_receipt_path=None):
     started = time.monotonic()
     receipt_data = receipt_path.read_bytes()
     receipt = json.loads(receipt_data)
-    require(receipt['native_exit'] == 0 and receipt['mapped_design']['top'] == TOP, 'Wrong synthesis input')
     manifest = manifest_path.read_bytes()
-    require(digest(manifest) == receipt['public_manifest_sha256'], 'Wrong library manifest')
     require(digest(Path(PAPER_RELATIVE).read_bytes()) == PAPER_SHA256, 'Wrong paper edition')
-    prefix = 'cd ' + shlex.quote(receipt['output_location']) + ' && LC_ALL=C '
 
-    def remote(args):
+    def remote(args, directory=receipt['output_location']):
+        prefix = 'cd ' + shlex.quote(directory) + ' && LC_ALL=C '
         return subprocess.check_output(['ssh', '-o', 'BatchMode=yes', '--', host, prefix + shlex.join(args)])
+
+    source = receipt
+    provenance = {}
+    if 'prior_receipt_sha256' in receipt or 'refinement_verified' in receipt:
+        require(prior_receipt_path is not None, 'Refinement requires --prior-receipt')
+        data = prior_receipt_path.read_bytes()
+        source = json.loads(data)
+        require(digest(data) == receipt['prior_receipt_sha256'] and source['run_id'] == receipt['source_run'],
+                'Refinement parent receipt mismatch')
+        require(receipt['outcome'] == 'passed' and receipt['native_exit'] == 0 and receipt['refinement_verified'] is True
+                and source['outcome'] == 'passed' and source['verified_mapped_output'] is True,
+                'Unqualified synthesis or refinement')
+        require(receipt['source_manifest_sha256'] == source['public_manifest_sha256'], 'Refinement manifest mismatch')
+        checkpoint = receipt['source_checkpoint_sha256']
+        require(checkpoint == source['artifacts']['optimized.db'] == source['available_stage_checkpoints']['optimized'],
+                'Refinement parent checkpoint mismatch')
+        require(remote(['sha256sum', 'optimized.db'], source['output_location']).split()[0].decode() == checkpoint,
+                'Stored parent checkpoint differs from the refinement input')
+        provenance = {str(prior_receipt_path): digest(data), 'parent/optimized.db': checkpoint}
+    else:
+        require(prior_receipt_path is None, 'Original synthesis does not take --prior-receipt')
+    require(source['native_exit'] == 0 and source['mapped_design']['top'] == TOP, 'Wrong synthesis input')
+    require(digest(manifest) == source['public_manifest_sha256'], 'Wrong library manifest')
 
     def pin_netlist():
         actual = remote(['sha256sum', 'mapped.v']).split()[0].decode()
@@ -168,13 +189,14 @@ def verify(receipt_path, manifest_path, host):
             'memory_instances': sum(counts.values()), 'by_master': by_master, 'compiled_bytes': total,
             'compiled_KiB': total / 1024, 'bytes_above_405_KiB': total - 405 * 1024, 'bytes_above_405_kB': total - 405000,
             'scope': 'Reachable synthesized blocks and compiled memory. Does not measure algorithms, accuracy, timing closure or physical implementation.',
-            'evidence_sha256': {**pins, **views}, 'elapsed_seconds': time.monotonic() - started}
+            'evidence_sha256': {**pins, **views, **provenance}, 'elapsed_seconds': time.monotonic() - started}
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('receipt', type=Path)
+    parser.add_argument('--prior-receipt', type=Path, help='Original synthesis receipt for an incremental refinement')
     parser.add_argument('--manifest', type=Path, default=Path('syn/tri_oracle_retained_compute_inputs.sha256'))
     parser.add_argument('--host', default='pxie1')
     args = parser.parse_args()
-    print(json.dumps(verify(args.receipt, args.manifest, args.host), indent=2, sort_keys=True))
+    print(json.dumps(verify(args.receipt, args.manifest, args.host, args.prior_receipt), indent=2, sort_keys=True))

@@ -14,6 +14,6 @@ Verified with Cadence Xcelium:
 
 [Native testbench](verilog/tri_oracle_raw32_residual_commit_tb.sv) · [Protocol controls](verilog/tri_oracle_raw32_residual_protocol_tb.sv) · [Numerical checker](syn/check_tri_oracle_raw32_residual_native.py)
 
-Genus mapped the repaired 20-core compute subsystem to 2,609,133 cells (7.4466 mm²). At 580 MHz, the slow 0.9 V, 125 °C corner missed setup by 6 ps. All three synthesis stages reported zero timing-loop breakers. A [mapped netlist check](syn/verify_retained_mapped_structure.py) found five four-core clusters and 623 compiled memory macros totaling 414,416 bytes. Routed timing, energy per token and full-model accuracy remain open.
+[Incremental synthesis](syn/tri_oracle_refine_retained_timing.tcl) improved the 20-core subsystem’s worst reported pre-layout setup slack from −6 to 0 ps at 580 MHz (0.9 V, 125 °C). Genus reported 2,600,375 cells, 7.4293 mm² of cell area and zero timing-loop breakers. The [netlist check](syn/verify_retained_mapped_structure.py) confirmed five four-core clusters and 623 compiled memories totaling 414,416 bytes. Routed timing, energy per token and full-model accuracy remain open.
 
 Data, memory libraries, build outputs, logs and verification records stay in `.cache/`. Memory models and trained weights must be supplied locally.
